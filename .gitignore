@@ -2,6 +2,8 @@
 
 # dependencies
 node_modules/
+.venv-math/
+models/
 
 # Expo
 .expo/
@@ -39,3 +41,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+.env
+
+# trace reports from verify:math --report
+.trace/

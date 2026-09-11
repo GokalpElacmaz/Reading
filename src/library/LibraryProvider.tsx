@@ -1,0 +1,803 @@
+import * as DocumentPicker from 'expo-document-picker';
+import * as Linking from 'expo-linking';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+
+import {
+  finishExtraction,
+  getDocument,
+  indexDocumentText,
+  listDocuments,
+  setDocStatus,
+} from '../db';
+import { usePdfEngine } from '../pdf/PdfEngine';
+import type { ExtractedDoc } from '../pdf/types';
+import {
+  mathOcrConfigured,
+  mathOcrReachable,
+  recognizeEquation,
+  shouldRecognizeInlineMath,
+} from '../math/ocr';
+import {
+  applyRecognitions,
+  discardLegacyRecognitions,
+  saveRecognition,
+} from '../math/results';
+import {
+  arxivTexFile,
+  legacyArxivSourceFile,
+  clearFigureCache,
+  layoutFile,
+  sourceFile,
+  writeText,
+} from '../storage/paths';
+import {
+  fetchSourceFiles,
+  normalizeArxivId,
+  type ArxivPaper,
+  type SourceFile,
+} from '../arxiv/api';
+import { parseSource } from '../arxiv/source';
+import { matchSourceToBlocks } from '../arxiv/match';
+import { buildDocFromTex } from '../tex/document';
+import {
+  ingestFile,
+  ingestFromUrl,
+  ingestTexFile,
+  readLayout,
+  titleFromFilename,
+  type ImportOutcome,
+} from './documents';
+import { figureBus } from './figureBus';
+
+export type JobState = {
+  phase: 'source' | 'text' | 'figures' | 'equations';
+  page: number;
+  total: number;
+  /** True while the model is reading equations off the page, which is slow
+   *  enough that the reader has to say so rather than just spin. */
+  slow?: boolean;
+  /**
+   * Why no equation is being converted, when none is.
+   *
+   * Recognition used to stop here in silence: with the service asleep the pass
+   * returned before its first request and the job was cleared, so the reader
+   * showed a paper full of flattened glyphs and said nothing at all. There is
+   * no way to tell that apart, from the outside, from an app that cannot
+   * typeset mathematics — which is exactly what it looked like.
+   */
+  blocked?: 'offline' | 'unconfigured';
+};
+
+type LibraryApi = {
+  /** Bumped whenever library data changes; screens refetch on it. */
+  version: number;
+  refresh(): void;
+  importViaPicker(): Promise<ImportOutcome[]>;
+  importTexViaPicker(): Promise<ImportOutcome | null>;
+  ingest(uri: string, name: string): Promise<ImportOutcome>;
+  ingestArxiv(paper: ArxivPaper): Promise<ImportOutcome>;
+  ensureProcessed(docId: string): Promise<void>;
+  /** Immediately rerender and reverify one PDF equation at higher quality. */
+  reevaluateEquation(docId: string, blockIndex: number): Promise<boolean>;
+  jobs: Record<string, JobState>;
+  /** Readable layouts already produced in this session. Published before
+   * optional figures and equation recognition begin. */
+  layouts: Record<string, ExtractedDoc>;
+  lastImport: ImportOutcome | null;
+  clearLastImport(): void;
+};
+
+const LibraryContext = createContext<LibraryApi | null>(null);
+
+type StoredTexSource = { arxivId: string; files: SourceFile[] };
+
+/** The author's LaTeX, if this document came from arXiv with its source. */
+function readTexSource(docId: string): StoredTexSource | null {
+  const file = arxivTexFile(docId);
+  if (!file.exists) return null;
+  try {
+    const value = JSON.parse(file.textSync()) as StoredTexSource;
+    return Array.isArray(value?.files) && value.files.length ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A PDF layout was cached before the document's TeX source became available. */
+function texLayoutOutstanding(docId: string, layout = readLayout(docId)) {
+  return Boolean(layout && layout.source !== 'tex' && readTexSource(docId));
+}
+
+/**
+ * The paper's arXiv number as an earlier version of the app recorded it. Those
+ * documents stored a bag of equations rather than the submission, which is not
+ * enough to build a reading view from — but the number is enough to fetch the
+ * submission again, so a library that predates this pipeline upgrades itself
+ * on the next pass rather than staying on the old one.
+ */
+function legacyArxivId(docId: string): string | null {
+  const file = legacyArxivSourceFile(docId);
+  if (!file.exists) return null;
+  try {
+    const value = JSON.parse(file.textSync()) as { arxivId?: unknown };
+    return typeof value.arxivId === 'string' ? normalizeArxivId(value.arxivId) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The stamp arXiv prints down the left margin of every PDF it serves. */
+const ARXIV_STAMP = /arXiv[:\s]\s*((?:\d{4}\.\d{4,5})|(?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}))(v\d+)?/i;
+
+/**
+ * The paper's arXiv number, from the PDF itself.
+ *
+ * A PDF shared out of Safari is the same paper as one added from the arXiv
+ * screen, and its source is just as available — the app simply was not told
+ * where it came from. The stamp in the margin says.
+ */
+function arxivIdFromText(doc: ExtractedDoc): string | null {
+  for (const block of doc.blocks) {
+    if (block.p > 2) break;
+    const m = block.s.match(ARXIV_STAMP);
+    if (m) return normalizeArxivId(m[1] + (m[2] ?? ''));
+  }
+  return null;
+}
+
+/**
+ * Fetch a submission and keep it beside the document. Returns null when arXiv
+ * has no source for it — the author uploaded a PDF — or when the phone is not
+ * on the network, in which case the PDF path still works.
+ */
+async function fetchAndStoreSource(docId: string, arxivId: string): Promise<SourceFile[] | null> {
+  try {
+    const files = await fetchSourceFiles(arxivId);
+    if (!files?.length) return null;
+    writeText(arxivTexFile(docId), JSON.stringify({ arxivId, files }));
+    return files;
+  } catch (e) {
+    console.warn('[arxiv] source unavailable', String((e as any)?.message ?? e));
+    return null;
+  }
+}
+
+/**
+ * The fallback tier: a document extracted from its PDF, whose arXiv source we
+ * still hold. Matching the source's equations onto the detected maths blocks
+ * gives the author's own LaTeX for most of them without a model.
+ */
+function applySourceEquations(doc: ExtractedDoc, files: SourceFile[]) {
+  try {
+    const parsed = parseSource(files.map((f) => f.text).join('\n'));
+    if (!parsed.equations.length) return;
+    const { matched } = matchSourceToBlocks(doc.blocks, parsed.equations, parsed.macros);
+    doc.macros = parsed.macros;
+    matched.forEach((tex, index) => {
+      doc.blocks[index].latex = tex;
+      doc.blocks[index].latexConfidence = 1;
+      doc.blocks[index].latexFromSource = true;
+    });
+  } catch (e) {
+    console.warn('[arxiv] could not apply source equations', String((e as any)?.message ?? e));
+  }
+}
+
+type Pending =
+  | { kind: 'block'; block: number }
+  | { kind: 'run'; block: number; run: number };
+
+/** Notation still waiting to be turned into LaTeX, display equations first. */
+function pendingRecognition(doc: ExtractedDoc) {
+  const pending: Pending[] = [];
+  // Display equations first, all of them, before any inline notation. They are
+  // the ones the reader is waiting on — a paper's argument is carried by its
+  // numbered equations — and interleaving the two meant equation (40) waited
+  // behind three hundred inline fragments.
+  const inline: Pending[] = [];
+  doc.blocks.forEach((block, blockIndex) => {
+    if (block.t === 'math' && !block.latex && block.r) {
+      pending.push({ kind: 'block', block: blockIndex });
+    }
+    block.runs?.forEach((run, runIndex) => {
+      if (run.t !== 'math' || run.latex || !run.r) return;
+      if (shouldRecognizeInlineMath(run.source)) {
+        inline.push({ kind: 'run', block: blockIndex, run: runIndex });
+      }
+    });
+  });
+  return pending.concat(inline);
+}
+
+function paddedRegion(
+  region: { x: number; y: number; w: number; h: number },
+  xFactor: number,
+  yFactor: number,
+  minY = 0
+) {
+  const dx = region.w * xFactor;
+  // A percentage of a bad, one-row detection is still a bad crop. Display
+  // fractions and aligned environments need an absolute minimum allowance in
+  // page coordinates as well as proportional growth.
+  const dy = Math.max(region.h * yFactor, minY);
+  const x = Math.max(0, region.x - dx);
+  const y = Math.max(0, region.y - dy);
+  return {
+    x,
+    y,
+    w: Math.min(1 - x, region.w + dx * 2),
+    h: Math.min(1 - y, region.h + dy * 2),
+  };
+}
+
+export function LibraryProvider({ children }: { children: React.ReactNode }) {
+  const engine = usePdfEngine();
+  const [version, setVersion] = useState(0);
+  const [jobs, setJobs] = useState<Record<string, JobState>>({});
+  const [layouts, setLayouts] = useState<Record<string, ExtractedDoc>>({});
+  const [lastImport, setLastImport] = useState<ImportOutcome | null>(null);
+
+  const queue = useRef<string[]>([]);
+  const inflight = useRef(new Map<string, Promise<void>>()).current;
+  const equationRechecks = useRef(new Map<string, Promise<boolean>>()).current;
+
+  const refresh = useCallback(() => setVersion((v) => v + 1), []);
+
+  const setJob = useCallback((docId: string, state: JobState | null) => {
+    setJobs((prev) => {
+      if (!state) {
+        if (!(docId in prev)) return prev;
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      }
+      return { ...prev, [docId]: state };
+    });
+  }, []);
+
+  /**
+   * Turn one document into reflowable blocks.
+   *
+   * Two routes, and the first one is much the better: when arXiv gave us the
+   * author's LaTeX the whole reading view is built from it — every equation is
+   * the author's own, and the document is ready in a few tens of milliseconds.
+   * Only a paper with no source is extracted from the rendered PDF, and only
+   * then does anything have to be recognised.
+   */
+  const processDocument = useCallback(
+    async (docId: string) => {
+      const row = await getDocument(docId);
+      if (!row) return;
+
+      await setDocStatus(docId, 'processing');
+      refresh();
+
+      // Resuming an interrupted import must not start over: re-extracting
+      // would rewrite the layout and throw away every equation already
+      // recognised. Reuse what is on disk and go straight to the notation.
+      const existing = readLayout(docId);
+      let source = readTexSource(docId);
+      let doc: ExtractedDoc;
+
+      // A cached PDF extraction must never outrank source that arrived later
+      // (for example after an interrupted arXiv import). TeX is the primary
+      // route whenever it exists; the cached PDF layout is only a fallback.
+      if (existing && !source) {
+        doc = existing;
+      } else {
+        let built: ExtractedDoc | null = null;
+        if (!source) {
+          const known = legacyArxivId(docId);
+          if (known) {
+            setJob(docId, { phase: 'source', page: 0, total: 0 });
+            const files = await fetchAndStoreSource(docId, known);
+            if (files) source = { arxivId: known, files };
+          }
+        }
+
+        if (source) {
+          setJob(docId, { phase: 'source', page: 0, total: 0 });
+          // The page count is the one thing the source cannot tell us, and the
+          // reader wants it for "original page". It is one open, not an
+          // extraction, so a paper with source never pays for the slow path.
+          let pageCount: number | undefined;
+          try {
+            pageCount = (await engine.pageInfo(docId)).pages;
+          } catch {
+            pageCount = undefined;
+          }
+          try {
+            built = buildDocFromTex(source.files, { pageCount, title: row.title });
+          } catch (e) {
+            console.warn('[tex] could not build from source', String((e as any)?.message ?? e));
+          }
+        }
+
+        if (!built) {
+          setJob(docId, { phase: 'text', page: 0, total: 0 });
+          let extracted = existing;
+          if (!extracted) {
+            try {
+              extracted = await engine.extract(docId, ({ page, total }) =>
+                setJob(docId, { phase: 'text', page, total })
+              );
+            } catch (e: any) {
+              await setDocStatus(docId, 'failed', String(e?.message ?? e));
+              setJob(docId, null);
+              refresh();
+              return;
+            }
+          }
+
+          // A PDF shared out of Safari carries arXiv's own stamp in its margin,
+          // so a paper the app was never told the provenance of can still be
+          // read from its source rather than recognised from its pixels.
+          let files = source?.files ?? null;
+          if (!files) {
+            const stamped = arxivIdFromText(extracted);
+            if (stamped) {
+              setJob(docId, { phase: 'source', page: 0, total: 0 });
+              files = await fetchAndStoreSource(docId, stamped);
+            }
+          }
+          if (files && !source) {
+            try {
+              built = buildDocFromTex(files, { pageCount: extracted.pageCount, title: row.title });
+            } catch (e) {
+              console.warn('[tex] could not build from source', String((e as any)?.message ?? e));
+            }
+          }
+
+          if (!built) {
+            built = extracted;
+            // A submission whose body would not build still holds its
+            // equations, and matching them onto the extracted maths blocks is
+            // exact where it lands — no model, no waiting.
+            if (files) applySourceEquations(built, files);
+          }
+        }
+
+        doc = built;
+        if (doc.source === 'tex') doc.originalAvailable = sourceFile(docId).exists;
+        // Block indexes can move whenever extraction improves. Old indexed
+        // image files must not be displayed under a new figure block.
+        clearFigureCache(docId);
+        writeText(layoutFile(docId), JSON.stringify(doc));
+
+        // Text is ready now. Publish it before indexing so database work can
+        // never hold the reader on its opening screen.
+        setLayouts((prev) => (prev[docId] === doc ? prev : { ...prev, [docId]: doc }));
+
+        await indexDocumentText(
+          docId,
+          doc.blocks.map((b, i) => ({ block: i, body: b.s })).filter((e) => e.body.length > 24)
+        );
+      }
+
+      discardLegacyRecognitions(doc);
+      applyRecognitions(docId, doc);
+
+      // Publish the document directly to readers before any optional visual
+      // work starts. The JSON file is persistence; it must not be a live
+      // synchronization boundary while equation results rewrite it.
+      setLayouts((prev) => (prev[docId] === doc ? prev : { ...prev, [docId]: doc }));
+
+      await finishExtraction(docId, {
+        title: doc.title || row.title,
+        author: doc.author,
+        pageCount: doc.pageCount,
+        charCount: doc.charCount,
+        contentCharCount: doc.contentCharCount || doc.charCount,
+        status: doc.scanned ? 'original' : 'ready',
+      });
+      refresh();
+
+      // Everything below is recognition, and only a document with no source
+      // ever needs it. One probe first: if nothing is listening — the usual
+      // case on a phone whose Mac is asleep — the whole pass is skipped rather
+      // than each equation waiting out its own timeout.
+      if (readTexSource(docId)) {
+        setJob(docId, null);
+        refresh();
+        return;
+      }
+      const outstanding = pendingRecognition(doc);
+      if (!outstanding.length) {
+        setJob(docId, null);
+        refresh();
+        return;
+      }
+      if (!mathOcrConfigured() || !(await mathOcrReachable())) {
+        setJob(docId, {
+          phase: 'equations',
+          page: 0,
+          total: outstanding.length,
+          blocked: mathOcrConfigured() ? 'offline' : 'unconfigured',
+        });
+        refresh();
+        return;
+      }
+
+      const total = outstanding.length;
+      for (let position = 0; position < outstanding.length; position++) {
+        const target = outstanding[position];
+        setJob(docId, { phase: 'equations', page: position + 1, total, slow: true });
+
+        if (target.kind === 'block') {
+          const block = doc.blocks[target.block];
+          if (!block.r) continue;
+          try {
+            console.info('[math] rendering block', target.block, 'page', block.p);
+            const image = await engine.renderRegion(docId, block.p, block.r, 800, 0.82);
+            const context = await engine.renderRegion(
+              docId,
+              block.p,
+              paddedRegion(block.r, 0.01, 1.25, 0.025),
+              960,
+              0.92
+            );
+            console.info('[math] submitting block', target.block);
+            const recognized = await recognizeEquation(image, context, block.raw, doc.ocrText);
+            if (!recognized) {
+              console.info('[math] rejected block', target.block);
+              continue;
+            }
+            saveRecognition(docId, target.block, recognized);
+            if (!recognized.verified) {
+              console.info('[math] retained unverified block', target.block);
+              continue;
+            }
+            block.latex = recognized.latex;
+            block.latexConfidence = recognized.confidence;
+            figureBus.emit(docId, target.block);
+            console.info('[math] accepted block', target.block);
+          } catch (e) {
+            console.warn('[math] block', target.block, String((e as any)?.message ?? e));
+          }
+          continue;
+        }
+
+        const run = doc.blocks[target.block].runs?.[target.run];
+        if (!run || run.t !== 'math' || !run.r || run.p == null) continue;
+        try {
+          console.info('[math] rendering inline', target.block, target.run, 'page', run.p);
+          const image = await engine.renderRegion(docId, run.p, run.r, 480, 0.9);
+          const context = await engine.renderRegion(
+            docId,
+            run.p,
+            paddedRegion(run.r, 0.45, 0.65),
+            560,
+            0.92
+          );
+          console.info('[math] submitting inline', target.block, target.run);
+          const recognized = await recognizeEquation(image, context, run.source, doc.ocrText);
+          if (!recognized) {
+            console.info('[math] rejected inline', target.block, target.run);
+            continue;
+          }
+          saveRecognition(docId, target.block, recognized, target.run);
+          if (!recognized.verified) {
+            console.info('[math] retained unverified inline', target.block, target.run);
+            continue;
+          }
+          run.latex = recognized.latex;
+          run.latexConfidence = recognized.confidence;
+          figureBus.emit(docId, target.block);
+          console.info('[math] accepted inline', target.block, target.run);
+        } catch (e) {
+          console.warn('[math] inline', target.block, String((e as any)?.message ?? e));
+        }
+      }
+
+      setJob(docId, null);
+      refresh();
+    },
+    [engine, refresh, setJob]
+  );
+
+  const drain = useCallback(async () => {
+    // A document can spend minutes waiting for each remote equation check.
+    // That wait must not hold the whole library queue: start queued documents
+    // independently. PdfEngine still serializes the brief WebView operations,
+    // while network verification can overlap text extraction for another PDF.
+    while (queue.current.length) {
+      const docId = queue.current.shift()!;
+      if (inflight.has(docId)) continue;
+      const task = processDocument(docId)
+        .catch((e) => console.warn('[process] document', docId, String((e as any)?.message ?? e)))
+        .finally(() => inflight.delete(docId));
+      inflight.set(docId, task);
+    }
+  }, [inflight, processDocument]);
+
+  const enqueue = useCallback(
+    (docId: string) => {
+      if (!queue.current.includes(docId) && !inflight.has(docId)) queue.current.push(docId);
+      void drain();
+    },
+    [drain, inflight]
+  );
+
+  /**
+   * True when a document still has notation waiting to be typeset. Conversion
+   * happens once, at import, and can take a long time — so it has to survive
+   * being interrupted by a reload, a crash or the app being closed. Without
+   * this an interrupted import leaves equations unconverted forever, because
+   * `ensureProcessed` sees a layout on disk and returns.
+   */
+  const mathOutstanding = useCallback((docId: string) => {
+    if (!mathOcrConfigured()) return false;
+    if (readTexSource(docId)) return false;
+    const doc = readLayout(docId);
+    if (!doc) return false;
+    return pendingRecognition(doc).length > 0;
+  }, []);
+
+  const ensureProcessed = useCallback(
+    async (docId: string) => {
+      const layout = readLayout(docId);
+      if (layout) {
+        // Layout is done, but recognition may still be running or may have been
+        // cut short. Make sure it is queued — then return immediately. Awaiting
+        // the job here is what left a freshly added paper on a blank "opening"
+        // screen for the whole ten minutes: the text is ready, and every
+        // equation upgrades itself in place as its own result lands.
+        if ((texLayoutOutstanding(docId, layout) || mathOutstanding(docId)) && !inflight.has(docId)) {
+          queue.current = [docId, ...queue.current.filter((id) => id !== docId)];
+          void drain();
+        }
+        return;
+      }
+      if (!inflight.has(docId)) {
+        queue.current = [docId, ...queue.current.filter((id) => id !== docId)];
+        void drain();
+      }
+      // The readable layout is committed before optional figures and OCR. Do
+      // not make opening a book wait for a LAN model or hundreds of images.
+      // Extraction time grows with the size and complexity of the PDF. A
+      // fixed timeout made a healthy, still-running conversion look like a
+      // failure in the reader. Keep waiting while the job is alive; the
+      // processor records genuine extraction errors as `failed` below.
+      while (true) {
+        if (readLayout(docId)) return;
+        const row = await getDocument(docId);
+        if (row?.status === 'failed') return;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    },
+    [drain, inflight, mathOutstanding]
+  );
+
+  const ingest = useCallback(
+    async (uri: string, name: string) => {
+      const outcome = await ingestFile(uri, name);
+      if (!outcome.alreadyHad) enqueue(outcome.id);
+      refresh();
+      setLastImport(outcome);
+      return outcome;
+    },
+    [enqueue, refresh]
+  );
+
+  /**
+   * Adding from arXiv gets us something a file never can: the author's own
+   * LaTeX. Fetch it alongside the PDF and keep it next to the document — the
+   * reading view is then built from the source itself, and every equation in
+   * it is the author's, exactly as written. A paper with no source falls back
+   * to reading the PDF and recognising its formulas, which is slower and less
+   * certain but still never a picture.
+   */
+  const ingestArxiv = useCallback(
+    async (paper: ArxivPaper) => {
+      const outcome = await ingestFromUrl(paper.pdfUrl, `${paper.id}.pdf`, paper.title);
+      let sourceAdded = false;
+      // Content identity means a PDF first imported from Files can later be
+      // recognized as the same paper when added from arXiv. Attach the newly
+      // known source even though the PDF itself is not a new document.
+      if (!readTexSource(outcome.id)) {
+        try {
+          const files = await fetchSourceFiles(paper.id);
+          if (files?.length) {
+            writeText(arxivTexFile(outcome.id), JSON.stringify({ arxivId: paper.id, files }));
+            sourceAdded = true;
+          }
+        } catch (e) {
+          // No source is not a failure: the PDF is extracted instead.
+          console.warn('[arxiv] source unavailable', e);
+        }
+      }
+      if (!outcome.alreadyHad || sourceAdded) {
+        enqueue(outcome.id);
+      }
+      refresh();
+      setLastImport(outcome);
+      return outcome;
+    },
+    [enqueue, refresh]
+  );
+
+  const importViaPicker = useCallback(async () => {
+    const result = await DocumentPicker.getDocumentAsync({
+      type: 'application/pdf',
+      multiple: true,
+      copyToCacheDirectory: true,
+    });
+    if (result.canceled || !result.assets?.length) return [];
+    const outcomes: ImportOutcome[] = [];
+    const failures: string[] = [];
+    for (const asset of result.assets) {
+      try {
+        outcomes.push(await ingest(asset.uri, asset.name || 'Document.pdf'));
+      } catch (e) {
+        console.warn('[import] failed', e);
+        failures.push(`${asset.name || 'Document.pdf'}: ${String((e as any)?.message ?? e)}`);
+      }
+    }
+    // Previously every native copy failure was swallowed here. The Add screen
+    // then stayed put with no explanation, which looked like a dead upload
+    // button. Successful files still import; if none did, show the real cause.
+    if (!outcomes.length && failures.length) {
+      throw new Error(failures.join('\n'));
+    }
+    return outcomes;
+  }, [ingest]);
+
+  const importTexViaPicker = useCallback(async () => {
+    const result = await DocumentPicker.getDocumentAsync({
+      // iOS commonly exposes .tex as public.data rather than a TeX or plain-
+      // text MIME type. Filtering by MIME therefore greys out valid sources.
+      // The importer validates both the .tex suffix and its contents after the
+      // user chooses it.
+      type: '*/*',
+      multiple: false,
+      copyToCacheDirectory: true,
+    });
+    if (result.canceled || !result.assets?.[0]) return null;
+    const asset = result.assets[0];
+    const outcome = await ingestTexFile(asset.uri, asset.name || 'document.tex');
+    if (!outcome.alreadyHad) enqueue(outcome.id);
+    refresh();
+    setLastImport(outcome);
+    return outcome;
+  }, [enqueue, refresh]);
+
+  const reevaluateEquation = useCallback(
+    async (docId: string, blockIndex: number): Promise<boolean> => {
+      const key = `${docId}:${blockIndex}`;
+      const running = equationRechecks.get(key);
+      if (running) return running;
+
+      const task = (async () => {
+        const doc = layouts[docId] ?? readLayout(docId);
+        const block = doc?.blocks[blockIndex];
+        // Author TeX is already the source of truth. Re-evaluation is only for
+        // image recognition from PDFs.
+        if (
+          !doc ||
+          readTexSource(docId) ||
+          !block ||
+          block.t !== 'math' ||
+          block.latexFromSource ||
+          !block.r
+        ) {
+          return false;
+        }
+        if (!mathOcrConfigured() || !(await mathOcrReachable())) {
+          throw new Error('The equation recognizer is not reachable.');
+        }
+
+        // A manual correction gets more pixels and more surrounding context
+        // than the background pass. PdfEngine serializes only the brief page
+        // renders; this request does not wait behind the remaining OCR queue.
+        const image = await engine.renderRegion(docId, block.p, block.r, 1280, 0.96);
+        const context = await engine.renderRegion(
+          docId,
+          block.p,
+          // The manual path is intentionally more generous than background
+          // processing: the tap is explicit evidence that the first framing
+          // was wrong.
+          paddedRegion(block.r, 0.02, 2.0, 0.04),
+          1280,
+          0.96
+        );
+        const recognized = await recognizeEquation(image, context, block.raw, doc.ocrText, true);
+        if (!recognized) throw new Error('The equation could not be read.');
+
+        // Always overwrite the old decision. If the stronger pass cannot
+        // verify the old formula, keeping it on screen would preserve the very
+        // answer the reader reported as wrong.
+        saveRecognition(docId, blockIndex, recognized);
+        if (recognized.verified) {
+          block.latex = recognized.latex;
+          block.latexConfidence = recognized.confidence;
+        } else {
+          delete block.latex;
+          delete block.latexConfidence;
+        }
+        figureBus.emit(docId, blockIndex);
+        return recognized.verified;
+      })().finally(() => equationRechecks.delete(key));
+
+      equationRechecks.set(key, task);
+      return task;
+    },
+    [engine, equationRechecks, layouts]
+  );
+
+  // Anything left half-processed by a previous launch.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const docs = await listDocuments();
+      if (cancelled) return;
+      // Half-extracted documents, and documents whose notation was only
+      // partly typeset before the app was closed. Conversion is a one-time
+      // cost per paper, but it is a long one, so it has to be picked back up
+      // rather than abandoned wherever it stopped.
+      docs
+        .filter(
+          (d) =>
+            d.status === 'pending' ||
+            d.status === 'processing' ||
+            texLayoutOutstanding(d.id) ||
+            mathOutstanding(d.id)
+        )
+        .forEach((d) => enqueue(d.id));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [enqueue, mathOutstanding]);
+
+  // Share sheet / "Open in Reading".
+  const handleUrl = useCallback(
+    (url: string | null) => {
+      if (!url || !url.startsWith('file://')) return;
+      const name = decodeURIComponent(url.split('/').pop() || 'Document.pdf');
+      ingest(url, name).catch((e) => console.warn('[share] failed', e));
+    },
+    [ingest]
+  );
+
+  useEffect(() => {
+    Linking.getInitialURL().then(handleUrl).catch(() => undefined);
+    const sub = Linking.addEventListener('url', ({ url }) => handleUrl(url));
+    return () => sub.remove();
+  }, [handleUrl]);
+
+  const api = useMemo<LibraryApi>(
+    () => ({
+      version,
+      refresh,
+      importViaPicker,
+      importTexViaPicker,
+      ingest,
+      ingestArxiv,
+      ensureProcessed,
+      reevaluateEquation,
+      jobs,
+      layouts,
+      lastImport,
+      clearLastImport: () => setLastImport(null),
+    }),
+    [ensureProcessed, importTexViaPicker, importViaPicker, ingest, jobs, lastImport, layouts, reevaluateEquation, refresh, version]
+  );
+
+  return <LibraryContext.Provider value={api}>{children}</LibraryContext.Provider>;
+}
+
+export function useLibrary(): LibraryApi {
+  const ctx = useContext(LibraryContext);
+  if (!ctx) throw new Error('useLibrary must be used inside LibraryProvider');
+  return ctx;
+}
+
+export { titleFromFilename };

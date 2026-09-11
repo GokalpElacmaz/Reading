@@ -1,0 +1,34 @@
+model:
+  arch: unimernet
+  model_type: unimernet
+  model_config:
+    model_name: ./models/unimernet_base
+    max_seq_len: 1536
+  load_pretrained: true
+  pretrained: ./models/unimernet_base/pytorch_model.pth
+  tokenizer_config:
+    path: ./models/unimernet_base
+
+datasets:
+  formula_rec_eval:
+    vis_processor:
+      eval:
+        name: formula_image_eval
+        image_size: [192, 672]
+
+run:
+  runner: runner_iter
+  task: unimernet_train
+  batch_size_train: 1
+  batch_size_eval: 1
+  num_workers: 0
+  seed: 42
+  output_dir: ./output/math-ocr
+  evaluate: true
+  test_splits: [eval]
+  device: cpu
+  world_size: 1
+  dist_url: env://
+  distributed: false
+  generate_cfg:
+    temperature: 0.0
