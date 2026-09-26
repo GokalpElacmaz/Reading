@@ -22,6 +22,9 @@ import { sourceFile } from '../storage/paths';
 
 type Job = {
   parts: string[];
+  kind: string;
+  timer: ReturnType<typeof setTimeout>;
+  touch: () => void;
   resolve: (value: { payload: string; info: any }) => void;
   reject: (error: Error) => void;
   onProgress?: (p: ExtractProgress) => void;
@@ -46,7 +49,28 @@ export type PdfEngineApi = {
 
 const EngineContext = createContext<PdfEngineApi | null>(null);
 
-const TRANSFER_CHUNK = 180 * 1024;
+// 135 KiB becomes exactly 180 KiB of base64. Only one native chunk and one
+// encoded string exist in React Native at a time, regardless of PDF size.
+const TRANSFER_BYTES = 135 * 1024;
+const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeBase64(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const hasB = i + 1 < bytes.length;
+    const hasC = i + 2 < bytes.length;
+    const b = hasB ? bytes[i + 1] : 0;
+    const c = hasC ? bytes[i + 2] : 0;
+    const value = (a << 16) | (b << 8) | c;
+    out +=
+      BASE64[(value >> 18) & 63] +
+      BASE64[(value >> 12) & 63] +
+      (hasB ? BASE64[(value >> 6) & 63] : '=') +
+      (hasC ? BASE64[value & 63] : '=');
+  }
+  return out;
+}
 
 export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
   const [files, setFiles] = useState<EngineFiles | null>(null);
@@ -60,6 +84,21 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
   const readyWaiters = useRef<{ resolve: () => void; reject: (e: Error) => void }[]>([]);
   const readyRef = useRef(false);
   const fatal = useRef<Error | null>(null);
+
+  const rejectAll = useCallback(
+    (error: Error) => {
+      readyRef.current = false;
+      setReady(false);
+      openKey.current = null;
+      jobs.forEach((job) => {
+        clearTimeout(job.timer);
+        job.reject(error);
+      });
+      jobs.clear();
+      readyWaiters.current.splice(0).forEach((waiter) => waiter.reject(error));
+    },
+    [jobs]
+  );
 
   useEffect(() => {
     installEngine()
@@ -83,7 +122,24 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
   const waitReady = useCallback(() => {
     if (readyRef.current) return Promise.resolve();
     if (fatal.current) return Promise.reject(fatal.current);
-    return new Promise<void>((resolve, reject) => readyWaiters.current.push({ resolve, reject }));
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (error: Error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      };
+      const timer = setTimeout(() => {
+        const index = readyWaiters.current.indexOf(waiter);
+        if (index >= 0) readyWaiters.current.splice(index, 1);
+        reject(new Error('PDF engine did not become ready within 30 seconds'));
+      }, 30_000);
+      readyWaiters.current.push(waiter);
+    });
   }, []);
 
   const inject = useCallback((js: string) => {
@@ -107,16 +163,20 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
       if (!job) return;
       switch (msg.k) {
         case 'progress':
+          job.touch();
           job.onProgress?.({ page: msg.page, total: msg.total });
           break;
         case 'res':
+          job.touch();
           job.parts[msg.i] = msg.s;
           break;
         case 'done':
+          clearTimeout(job.timer);
           jobs.delete(msg.id);
           job.resolve({ payload: job.parts.join(''), info: msg });
           break;
         case 'error':
+          clearTimeout(job.timer);
           jobs.delete(msg.id);
           job.reject(new Error(msg.m || 'engine error'));
           break;
@@ -128,16 +188,32 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
   /** Send one command and wait for its `done`. */
   const call = useCallback(
     (
+      kind: string,
       build: (id: number) => string,
-      onProgress?: (p: ExtractProgress) => void
+      onProgress?: (p: ExtractProgress) => void,
+      inactivityMs = 90_000
     ): Promise<{ payload: string; info: any }> => {
       const id = nextId.current++;
       return new Promise((resolve, reject) => {
-        jobs.set(id, { parts: [], resolve, reject, onProgress });
+        let timer: ReturnType<typeof setTimeout>;
+        const touch = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            jobs.delete(id);
+            reject(new Error(`PDF engine ${kind} timed out after ${Math.round(inactivityMs / 1000)} seconds`));
+            rejectAll(new Error(`PDF engine stopped responding during ${kind}`));
+            webRef.current?.reload();
+          }, inactivityMs);
+          const job = jobs.get(id);
+          if (job) job.timer = timer;
+        };
+        timer = setTimeout(() => undefined, inactivityMs);
+        jobs.set(id, { parts: [], kind, timer, touch, resolve, reject, onProgress });
+        touch();
         inject(build(id));
       });
     },
-    [inject, jobs]
+    [inject, jobs, rejectAll]
   );
 
   /** Make sure `docId` is the document currently loaded in the engine. */
@@ -149,14 +225,19 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
       const key = `${docId}:${file.size}`;
       if (openKey.current === key) return;
 
-      const base64 = await file.base64();
       inject(`window.RE.begin(${JSON.stringify(key)})`);
-      for (let i = 0; i < base64.length; i += TRANSFER_CHUNK) {
-        inject(`window.RE.chunk(${JSON.stringify(key)},"${base64.substr(i, TRANSFER_CHUNK)}")`);
-        // Let the UI breathe between chunks on large files.
-        if (i + TRANSFER_CHUNK < base64.length) await new Promise((r) => setTimeout(r, 0));
+      const handle = file.open();
+      try {
+        while ((handle.offset ?? 0) < file.size) {
+          const bytes = handle.readBytes(Math.min(TRANSFER_BYTES, file.size - (handle.offset ?? 0)));
+          inject(`window.RE.chunk(${JSON.stringify(key)},"${encodeBase64(bytes)}")`);
+          // Let the UI and native bridge drain before reading the next chunk.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      } finally {
+        handle.close();
       }
-      await call((id) => `window.RE.open(${id},${JSON.stringify(key)})`);
+      await call('open', (id) => `window.RE.open(${id},${JSON.stringify(key)})`);
       openKey.current = key;
     },
     [call, inject, waitReady]
@@ -175,20 +256,21 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
       extract: (docId, onProgress) =>
         enqueue(async () => {
           await ensureOpen(docId);
-          const { payload } = await call((id) => `window.RE.extract(${id})`, onProgress);
+          const { payload } = await call('extract', (id) => `window.RE.extract(${id})`, onProgress);
           const doc = JSON.parse(payload) as ExtractedDoc;
           return doc;
         }),
       pageInfo: (docId) =>
         enqueue(async () => {
           await ensureOpen(docId);
-          const { payload } = await call((id) => `window.RE.info(${id})`);
+          const { payload } = await call('page info', (id) => `window.RE.info(${id})`);
           return JSON.parse(payload) as PdfPageInfo;
         }),
       renderRegion: (docId, page, rect, targetPx, quality) =>
         enqueue(async () => {
           await ensureOpen(docId);
           const { payload } = await call(
+            'region render',
             (id) =>
               `window.RE.region(${id},${page},${rect.x},${rect.y},${rect.w},${rect.h},${Math.round(
                 targetPx
@@ -200,6 +282,7 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
         enqueue(async () => {
           await ensureOpen(docId);
           const { payload } = await call(
+            'page render',
             (id) => `window.RE.region(${id},${page},0,0,1,1,${Math.round(targetPx)},0.82,0)`
           );
           return payload;
@@ -209,13 +292,9 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetAfterCrash = useCallback(() => {
-    readyRef.current = false;
-    setReady(false);
-    openKey.current = null;
-    jobs.forEach((job) => job.reject(new Error('engine restarted')));
-    jobs.clear();
+    rejectAll(new Error('PDF engine restarted'));
     webRef.current?.reload();
-  }, [jobs]);
+  }, [rejectAll]);
 
   return (
     <EngineContext.Provider value={api}>
@@ -237,7 +316,10 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
             onMessage={onMessage}
             onContentProcessDidTerminate={resetAfterCrash}
             onRenderProcessGone={resetAfterCrash}
-            onError={(e) => console.warn('[engine] webview error', e.nativeEvent)}
+            onError={(e) => {
+              console.warn('[engine] webview error', e.nativeEvent);
+              resetAfterCrash();
+            }}
             style={styles.web}
           />
         </View>

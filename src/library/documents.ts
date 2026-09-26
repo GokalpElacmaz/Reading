@@ -1,8 +1,15 @@
 import { File, Paths } from 'expo-file-system';
 import { copyAsync, getInfoAsync } from 'expo-file-system/legacy';
+import { strFromU8, unzipSync } from 'fflate';
 
-import { getDocument, insertDocument, listDocuments } from '../db';
-import { LAYOUT_VERSION, type ExtractedDoc } from '../pdf/types';
+import {
+  getDocument,
+  getDocumentByIdentity,
+  insertDocument,
+  listDocuments,
+  setDocumentIdentity,
+} from '../db';
+import { LAYOUT_VERSION, type Block, type ExtractedDoc } from '../pdf/types';
 import { arxivTexFile, docDir, layoutFile, sourceFile, writeText } from '../storage/paths';
 
 /** Stable across renames and locations; size makes the MD5 identity explicit. */
@@ -43,13 +50,21 @@ function fingerprint(file: File): { md5: string; size: number; id: string } {
 
 /** Also recognize documents imported before content-addressed IDs existed. */
 async function existingByContent(md5: string, size: number, canonicalId: string) {
+  const indexed = await getDocumentByIdentity('pdf', md5.toLowerCase(), size);
+  if (indexed && sourceFile(indexed.id).exists) return indexed;
   const canonical = await getDocument(canonicalId);
-  if (canonical && sourceFile(canonicalId).exists) return canonical;
+  if (canonical && sourceFile(canonicalId).exists) {
+    await setDocumentIdentity(canonical.id, 'pdf', md5.toLowerCase(), size);
+    return canonical;
+  }
 
   for (const row of await listDocuments()) {
     const source = sourceFile(row.id);
     if (!source.exists || source.size !== size) continue;
-    if (source.info({ md5: true }).md5?.toLowerCase() === md5.toLowerCase()) return row;
+    if (source.info({ md5: true }).md5?.toLowerCase() === md5.toLowerCase()) {
+      await setDocumentIdentity(row.id, 'pdf', md5.toLowerCase(), size);
+      return row;
+    }
   }
   return null;
 }
@@ -68,36 +83,105 @@ export function titleFromFilename(name: string): string {
 
 export type ImportOutcome = { id: string; title: string; alreadyHad: boolean };
 
-/** Store one local .tex file as authoritative source, with no PDF fallback. */
-export async function ingestTexFile(uri: string, displayName: string): Promise<ImportOutcome> {
-  if (!/\.tex$/i.test(displayName)) throw new Error('Choose a file whose name ends in .tex.');
+type PickedSource = { uri: string; name: string };
+const TEX_PROJECT_FILE = /\.(?:tex|bib|bbl|sty|cls)$/i;
+const MAX_TEX_FILES = 300;
+const MAX_TEX_EXPANDED_BYTES = 40 * 1024 * 1024;
 
-  const input = new File(uri);
-  const info = input.info({ md5: true });
-  if (!info.exists || !info.size || !info.md5) {
-    throw new Error('The selected TeX file could not be read.');
+function safeSourcePath(name: string): string | null {
+  const clean = name.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!clean || clean.startsWith('/') || clean.split('/').includes('..')) return null;
+  return TEX_PROJECT_FILE.test(clean) ? clean : null;
+}
+
+function shortHash(value: string): string {
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  for (let i = 0; i < value.length; i++) {
+    a = Math.imul(a ^ value.charCodeAt(i), 0x01000193) >>> 0;
+    b = Math.imul(b + value.charCodeAt(i), 0x85ebca6b) >>> 0;
   }
-  const text = await input.text();
-  if (
-    !text.trim() ||
-    !/\\(?:documentclass\b|begin\s*\{document\}|section\b|chapter\b|def\b|input\b)/.test(text)
-  ) {
-    throw new Error('The selected file does not look like a TeX document.');
+  return a.toString(36) + b.toString(36);
+}
+
+/** Store local TeX files or a ZIP project as authoritative source. */
+export async function ingestTexFiles(inputs: PickedSource[]): Promise<ImportOutcome> {
+  if (!inputs.length) throw new Error('Choose at least one TeX source file.');
+  const files: { name: string; text: string }[] = [];
+  const fingerprints: string[] = [];
+
+  for (const picked of inputs) {
+    const input = new File(picked.uri);
+    const info = input.info({ md5: true });
+    if (!info.exists || !info.size || !info.md5) throw new Error(`${picked.name} could not be read.`);
+    if (info.size > 25 * 1024 * 1024) throw new Error(`${picked.name} is too large for a TeX source bundle.`);
+    fingerprints.push(`${picked.name}:${info.size}:${info.md5}`);
+
+    if (/\.zip$/i.test(picked.name)) {
+      let acceptedFiles = 0;
+      let acceptedBytes = 0;
+      const archive = unzipSync(await input.bytes(), {
+        // fflate exposes central-directory sizes before inflation. Enforce the
+        // limits here so a small, hostile archive cannot first expand in RAM.
+        filter(entry) {
+          if (!safeSourcePath(entry.name) || entry.originalSize === 0) return false;
+          acceptedFiles += 1;
+          acceptedBytes += entry.originalSize;
+          if (acceptedFiles > MAX_TEX_FILES) {
+            throw new Error('The TeX archive contains too many source files.');
+          }
+          if (acceptedBytes > MAX_TEX_EXPANDED_BYTES) {
+            throw new Error('The expanded TeX project is too large.');
+          }
+          return true;
+        },
+      });
+      for (const [rawName, bytes] of Object.entries(archive)) {
+        const name = safeSourcePath(rawName);
+        if (!name || !bytes.length) continue;
+        files.push({ name, text: strFromU8(bytes) });
+        if (files.length > MAX_TEX_FILES) throw new Error('The TeX archive contains too many source files.');
+      }
+    } else {
+      const name = safeSourcePath(picked.name);
+      if (!name) throw new Error(`${picked.name} is not a supported TeX project file.`);
+      files.push({ name, text: await input.text() });
+    }
   }
 
-  const id = `t${docIdFor(info.md5, info.size)}`;
-  const title = titleFromFilename(displayName);
-  const existing = await getDocument(id);
-  if (existing && arxivTexFile(id).exists) {
-    return { id, title: existing.title, alreadyHad: true };
+  const total = files.reduce((sum, file) => sum + file.text.length, 0);
+  if (total > MAX_TEX_EXPANDED_BYTES) throw new Error('The expanded TeX project is too large.');
+  const tex = files.filter((file) => /\.tex$/i.test(file.name));
+  if (!tex.length || !tex.some((file) => /\\(?:documentclass\b|begin\s*\{document\})/.test(file.text))) {
+    throw new Error('No main TeX document was found in the selected source.');
+  }
+
+  fingerprints.sort();
+  const id = `t-${shortHash(fingerprints.join('|'))}`;
+  const contentHash = shortHash(
+    files
+      .slice()
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((file) => `${file.name}\0${file.text}`)
+      .join('\0')
+  );
+  const main = tex.find((file) => /\\documentclass\b/.test(file.text)) ?? tex[0];
+  const title = titleFromFilename(main.name.split('/').pop() || 'document.tex');
+  const existing =
+    (await getDocumentByIdentity('tex', contentHash, total)) ?? (await getDocument(id));
+  if (existing && arxivTexFile(existing.id).exists) {
+    return { id: existing.id, title: existing.title, alreadyHad: true };
   }
 
   docDir(id);
-  writeText(
-    arxivTexFile(id),
-    JSON.stringify({ arxivId: 'local', files: [{ name: displayName, text }] })
-  );
-  await insertDocument({ id, title, addedAt: Date.now() });
+  writeText(arxivTexFile(id), JSON.stringify({ arxivId: 'local', files }));
+  await insertDocument({
+    id,
+    title,
+    addedAt: Date.now(),
+    contentHash,
+    byteSize: total,
+    sourceKind: 'tex',
+  });
   return { id, title, alreadyHad: false };
 }
 
@@ -130,7 +214,14 @@ export async function ingestFile(uri: string, displayName: string): Promise<Impo
   if (dest.exists) dest.delete();
   await copyAsync({ from: uri, to: dest.uri });
 
-  await insertDocument({ id, title, addedAt: Date.now() });
+  await insertDocument({
+    id,
+    title,
+    addedAt: Date.now(),
+    contentHash: md5.toLowerCase(),
+    byteSize: size,
+    sourceKind: 'pdf',
+  });
   return { id, title, alreadyHad: false };
 }
 
@@ -144,17 +235,15 @@ export async function ingestFromUrl(
   displayName: string,
   knownTitle?: string
 ): Promise<ImportOutcome> {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`download failed (${response.status})`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.length < 1000) throw new Error('that download was empty');
-
   const temporary = new File(
     Paths.cache,
     `reading-download-${Date.now()}-${Math.random().toString(36).slice(2)}.pdf`
   );
-  temporary.write(bytes);
   try {
+    // SDK 57 streams this into the file destination instead of materialising
+    // the complete response as an ArrayBuffer in the JavaScript heap.
+    await File.downloadFileAsync(url, temporary);
+    if (!temporary.exists || temporary.size < 1000) throw new Error('that download was empty');
     assertPdf(temporary);
     const { md5, size, id } = fingerprint(temporary);
     const title = knownTitle?.trim() || titleFromFilename(displayName);
@@ -168,10 +257,32 @@ export async function ingestFromUrl(
     if (dest.exists) dest.delete();
     temporary.copy(dest);
 
-    await insertDocument({ id, title, addedAt: Date.now() });
+    await insertDocument({
+      id,
+      title,
+      addedAt: Date.now(),
+      contentHash: md5.toLowerCase(),
+      byteSize: size,
+      sourceKind: 'pdf',
+    });
     return { id, title, alreadyHad: false };
   } finally {
     if (temporary.exists) temporary.delete();
+  }
+}
+
+/**
+ * The blocks of whatever layout is on disk, of any version. Only for anchoring
+ * what was saved against that layout; the reader must use `readLayout`.
+ */
+export function readLayoutBlocks(docId: string): Block[] | null {
+  const file = layoutFile(docId);
+  if (!file.exists) return null;
+  try {
+    const layout = JSON.parse(file.textSync()) as Partial<ExtractedDoc>;
+    return Array.isArray(layout.blocks) ? layout.blocks : null;
+  } catch {
+    return null;
   }
 }
 

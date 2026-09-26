@@ -3,9 +3,13 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 
 import { installMathRenderer } from '../math/assets';
-import { getRecognition } from '../math/results';
+import {
+  equationRenderKey,
+  getEquationRenderSize,
+  saveEquationRenderSize,
+} from '../math/renderCache';
+import { blockAnchor, getRecognition, type RecognitionResult } from '../math/results';
 import { figureBus } from '../library/figureBus';
-import { readLayout } from '../library/documents';
 import type { Block } from '../pdf/types';
 import { fonts, useTheme } from '../theme';
 
@@ -108,6 +112,16 @@ function provisionalFor(block: Block): string {
 }
 
 /**
+ * What to typeset: the author's LaTeX where the block has it, a verified
+ * recognition, or the page's own glyphs while neither exists.
+ */
+function latexFor(block: Block, stored: RecognitionResult | null): string {
+  if (block.latexFromSource) return block.latex ?? provisionalFor(block);
+  if (stored?.verified) return stored.latex;
+  return block.latex ?? provisionalFor(block);
+}
+
+/**
  * A display equation, set as type.
  *
  * There is deliberately no picture here. A slice of the original page is a
@@ -138,19 +152,17 @@ export function MathEquation(props: {
   const web = useRef<WebView>(null);
   const [uri, setUri] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [latex, setLatex] = useState(() => {
-    const stored = getRecognition(props.docId, props.index);
-    if (stored?.verified) return stored.latex;
-    return props.block.latex ?? provisionalFor(props.block);
-  });
+  const [stored, setStored] = useState(() => getRecognition(props.docId, blockAnchor(props.block)));
+  const [latex, setLatex] = useState(() => latexFor(props.block, stored));
   const [height, setHeight] = useState(Math.max(46, props.fontSize * 2.4));
   const [naturalWidth, setNaturalWidth] = useState(props.width);
   const [failed, setFailed] = useState(false);
   const [recheck, setRecheck] = useState<'idle' | 'checking' | 'rejected'>('idle');
   const tagged = separateTag(latex);
-  const storedNumber = getRecognition(props.docId, props.index)?.number ?? null;
+  const storedNumber = stored?.number ?? null;
   const equationNumber = tagged.number ?? storedNumber;
   const viewportWidth = Math.max(120, props.width - (equationNumber ? 58 : 0));
+  const renderKey = equationRenderKey(tagged.body, props.fontSize, viewportWidth);
   // WebKit reports fractional glyph bounds while React Native lays the
   // WebView out in device pixels. Keep a small protected tail so the last
   // glyph is never exactly on (or fractionally beyond) the clipping edge.
@@ -171,15 +183,12 @@ export function MathEquation(props: {
   // result lands, rather than the document waiting for all of them.
   useEffect(() => {
     const refresh = () => {
-      const stored = getRecognition(props.docId, props.index);
-      const sourceValue = readLayout(props.docId)?.blocks[props.index]?.latex;
-      // `sourceValue` is absent whenever the stored layout cannot be read.
-      // The block in hand still carries the author's LaTeX, so fall back to it
-      // before resorting to the flattened characters — dropping straight to
-      // those turned correct equations into a row of loose symbols.
-      const value = stored?.verified
-        ? stored.latex
-        : sourceValue ?? props.block.latex ?? provisionalFor(props.block);
+      // The block in hand is the reader's layout. Re-reading the whole
+      // doc.json here, once per equation row, was a full parse of the
+      // document for every formula that scrolled into view.
+      const next = getRecognition(props.docId, blockAnchor(props.block));
+      setStored(next);
+      const value = latexFor(props.block, next);
       setLatex(value);
       if (value) {
         setFailed(false);
@@ -188,7 +197,7 @@ export function MathEquation(props: {
     // A row may mount after its equation finished while it was off-screen.
     refresh();
     return figureBus.on(props.docId, props.index, refresh);
-  }, [props.block.latex, props.block.raw, props.block.s, props.docId, props.index]);
+  }, [props.block, props.block.latex, props.block.raw, props.block.s, props.docId, props.index]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -204,7 +213,12 @@ export function MathEquation(props: {
 
   useEffect(() => {
     setNaturalWidth(viewportWidth);
-  }, [tagged.body, viewportWidth]);
+    const cached = getEquationRenderSize(props.docId, renderKey);
+    if (cached) {
+      setNaturalWidth(Math.max(viewportWidth, cached.width));
+      setHeight(cached.height);
+    }
+  }, [props.docId, renderKey, tagged.body, viewportWidth]);
 
   const requestRecheck = async () => {
     if (!props.onPress || recheck === 'checking') return;
@@ -299,6 +313,12 @@ export function MathEquation(props: {
                     }
                     if (message.width) {
                       setNaturalWidth(Math.max(viewportWidth, Math.ceil(message.width)));
+                    }
+                    if (message.width && message.height) {
+                      saveEquationRenderSize(props.docId, renderKey, {
+                        width: Math.ceil(message.width),
+                        height: Math.max(40, Math.min(2400, Math.ceil(message.height))),
+                      });
                     }
                   }
                 } catch {

@@ -53,6 +53,13 @@ export type Block = {
   a?: number;
   /** Set on the block that begins the references/bibliography tail. */
   ref?: boolean;
+  /** Why the extractor placed and classified this block as it did. */
+  origin?: {
+    page: number;
+    band?: { left: number; right: number };
+    confidence: number;
+    reason: string;
+  };
 };
 
 export type InlineRun =
@@ -83,7 +90,7 @@ export const FIGURE_RENDER_PX = 1100;
  * injected from this constant at install time (`engineAssets.ts`), so the three
  * can no longer disagree.
  */
-export const LAYOUT_VERSION = 14;
+export const LAYOUT_VERSION = 16;
 
 export type ExtractedDoc = {
   /** Author macros from arXiv source, for typesetting matched equations. */
@@ -122,6 +129,10 @@ export type ExtractedDoc = {
    * against them — and the equations have to be found by their typography.
    */
   ocrText?: boolean;
+  diagnostics?: {
+    twoColumnPages: number[];
+    lowConfidencePages: number[];
+  };
 };
 
 export type ExtractProgress = { page: number; total: number };

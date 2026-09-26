@@ -412,20 +412,29 @@ the transcription against the same image — behind one provider-neutral
 endpoint. Point the app at it:
 
 ```bash
-EXPO_PUBLIC_MATH_OCR_URL=http://192.168.1.29:8787/v1/equation npm start
+EXPO_PUBLIC_MATH_OCR_URL=http://YOUR_MAC_LAN_IP:8000/v1/equation npm start
 ```
 
 On the simulator `localhost` works; from a real phone use the Mac's LAN
-address. Recognition only has to be reachable while a document is importing —
-the LaTeX is stored with the document.
+address and keep the phone on the same network. You can instead put this URL in
+`.env`; after changing it, fully reload the app so Expo picks up the new value.
+The Mac's address can change when switching Wi-Fi networks. Recognition only
+has to be reachable while equations are being processed — the LaTeX is stored
+with the document.
 
-Start the service with the base checkpoint (the default) and, for the checking
-stage, an Anthropic key. The key lives on the server and never ships in the
-app:
+In a separate terminal, start the service with the base checkpoint (the default):
 
 ```bash
-ANTHROPIC_API_KEY=sk-ant-… .venv-math/bin/uvicorn local_math_ocr:app --app-dir server --host 0.0.0.0 --port 8787
+npm run ocr
 ```
+
+Keep that terminal running. Once model loading finishes, check
+`http://YOUR_MAC_LAN_IP:8000/health` for `"ready": true`. If a document shows
+“recognition offline”, tap that status to retry after the service is ready.
+Starting Expo alone does not start recognition.
+
+For the optional Claude checking stage, run `ANTHROPIC_API_KEY=sk-ant-… npm run ocr`
+instead. The key lives on the server and never ships in the app.
 
 `GET /health` reports which model is doing each stage, and the corroboration
 threshold. Without a key the service still answers, and a reading that KaTeX

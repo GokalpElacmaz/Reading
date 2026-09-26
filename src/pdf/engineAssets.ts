@@ -1,6 +1,7 @@
 import { Asset } from 'expo-asset';
 import { Directory, File, Paths } from 'expo-file-system';
 
+import { fnv1a } from '../util/hash';
 import { LAYOUT_VERSION } from './types';
 
 /**
@@ -9,7 +10,11 @@ import { LAYOUT_VERSION } from './types';
  * a directory we own and point the engine WebView at an HTML file there.
  */
 
-const ENGINE_BUILD = 34; // bump to force a rewrite after editing engine.txt
+const MODULES: number[] = [
+  require('../../assets/pdfjs/pdf.lib.txt'),
+  require('../../assets/pdfjs/pdf.worker.txt'),
+  require('../../assets/pdfjs/engine.txt'),
+];
 
 /**
  * The engine stamps every layout it writes with the format version. It is a
@@ -56,27 +61,41 @@ function put(dir: Directory, name: string, contents: string) {
   file.write(contents);
 }
 
+/**
+ * What the installed copy was built from: the layout version, the page that
+ * loads it, and the content of each script.
+ *
+ * This used to be a build number bumped by hand after editing engine.txt — the
+ * same kind of hand-kept step that let the layout version drift. Forgotten
+ * once, the phone keeps running the old engine, every layout it writes carries
+ * a version the reader rejects, and a document waits for ever on a layout that
+ * never becomes readable. The bundler records each asset's MD5; reading the
+ * file is only the fallback for when it did not.
+ */
+async function buildStamp(): Promise<string> {
+  const parts = [String(LAYOUT_VERSION), fnv1a(HTML)];
+  for (const mod of MODULES) parts.push(Asset.fromModule(mod).hash ?? fnv1a(await assetText(mod)));
+  return parts.join(':');
+}
+
 export function installEngine(): Promise<EngineFiles> {
   if (cached) return cached;
   cached = (async () => {
     const dir = new Directory(Paths.document, 'engine');
     if (!dir.exists) dir.create({ intermediates: true });
 
+    const expected = await buildStamp();
     const stamp = new File(dir, 'build.txt');
     const html = new File(dir, 'index.html');
-    const fresh = stamp.exists && html.exists && stamp.textSync() === String(ENGINE_BUILD);
+    const fresh = stamp.exists && html.exists && stamp.textSync() === expected;
 
     if (!fresh) {
-      const [lib, worker, engine] = await Promise.all([
-        assetText(require('../../assets/pdfjs/pdf.lib.txt')),
-        assetText(require('../../assets/pdfjs/pdf.worker.txt')),
-        assetText(require('../../assets/pdfjs/engine.txt')),
-      ]);
+      const [lib, worker, engine] = await Promise.all(MODULES.map(assetText));
       put(dir, 'pdf.lib.js', lib);
       put(dir, 'pdf.worker.js', worker);
       put(dir, 'engine.js', stampVersion(engine));
       put(dir, 'index.html', HTML);
-      put(dir, 'build.txt', String(ENGINE_BUILD));
+      put(dir, 'build.txt', expected);
     }
 
     return { htmlUri: new File(dir, 'index.html').uri, dirUri: dir.uri };

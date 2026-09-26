@@ -59,6 +59,15 @@ export function recognitionFile(docId: string): File {
   return new File(docDir(docId), 'recognition.json');
 }
 
+/** An index-keyed recognition store, set aside until it is re-anchored. */
+export function legacyRecognitionFile(docId: string): File {
+  return new File(docDir(docId), 'recognition.v5.json');
+}
+
+export function equationRenderCacheFile(docId: string): File {
+  return new File(docDir(docId), 'equation-render-cache.json');
+}
+
 export function pageCacheFile(docId: string, page: number): File {
   return new File(docDir(docId), `page-${page}.jpg`);
 }

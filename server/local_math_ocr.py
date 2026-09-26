@@ -25,9 +25,11 @@ import io
 import json
 import os
 import re
+import select
 import subprocess
 import unicodedata
 import threading
+from collections import OrderedDict
 
 import torch
 from fastapi import FastAPI, HTTPException
@@ -65,6 +67,11 @@ CROP_CONSENSUS = float(os.environ.get("MATH_CROP_CONSENSUS", "0.95"))
 # which is a far better recogniser of printed mathematics than whatever put
 # that text layer there.
 TRUST_UNCHECKED_SCANS = os.environ.get("MATH_TRUST_UNCHECKED_SCANS", "") not in ("", "0", "false")
+# Read both crops in one batched generation when both readings are going to be
+# needed whatever the first one says. server/test_batched_recognition.py checks
+# that batching reads each crop exactly as reading it alone does.
+BATCH_READINGS = os.environ.get("MATH_BATCH_READINGS", "1") not in ("", "0", "false")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def choose_device() -> torch.device:
@@ -96,6 +103,18 @@ class Recognizer:
         with self.lock, torch.inference_mode():
             result = self.model.generate({"image": tensor})
         return clean_latex(result["pred_str"][0])
+
+    def predict_many(self, images: list[Image.Image]) -> list[str]:
+        """Several crops in one generation. The processor sizes every crop to
+        the same input, so they stack; if they ever do not, they are read in
+        turn."""
+        tensors = [self.processor(image.convert("RGB")) for image in images]
+        if len({tuple(tensor.shape) for tensor in tensors}) != 1:
+            return [self.predict(image) for image in images]
+        batch = torch.stack(tensors).to(self.device)
+        with self.lock, torch.inference_mode():
+            result = self.model.generate({"image": batch})
+        return [clean_latex(value) for value in result["pred_str"]]
 
 
 class LatexVerifier:
@@ -484,19 +503,24 @@ def signature(value: str) -> str:
 
 
 def reading_consensus(a: str, b: str) -> float:
-    """How much two readings of the same formula agree, 0..1, symmetric."""
-    sig_a, sig_b = signature(a), signature(b)
-    if len(sig_a) < 4 or len(sig_b) < 4:
-        return 0.0
-    counts: dict[str, int] = {}
-    for ch in sig_a:
-        counts[ch] = counts.get(ch, 0) + 1
-    shared = 0
-    for ch in sig_b:
-        if counts.get(ch, 0) > 0:
-            counts[ch] -= 1
-            shared += 1
-    return 2 * shared / (len(sig_a) + len(sig_b))
+    """Conservative agreement between two LaTeX readings, including structure.
+
+    A bag of glyphs suits the unordered PDF text layer, but it called a-b and
+    b-a, or x^2 and x_2, identical. Two OCR readings retain order and syntax:
+    require the same tokens, ignoring only explicit spacing and sizing.
+    This is corroboration alongside the image check, not proof of correctness.
+    """
+    ignored = {r"\left", r"\right", r"\displaystyle", r"\textstyle",
+               r"\,", r"\;", r"\:", r"\!", r"\ ", r"\quad", r"\qquad"}
+    aliases = {r"\dfrac": r"\frac", r"\tfrac": r"\frac"}
+
+    def tokens(value: str) -> list[str]:
+        return [aliases.get(token, token)
+                for token in re.findall(r"\\[a-zA-Z]+|\\.|[^\s]", value)
+                if token not in ignored]
+
+    first, second = tokens(a), tokens(b)
+    return 1.0 if first and first == second else 0.0
 
 
 def page_agreement(latex: str, page_text: str) -> float:
@@ -692,26 +716,105 @@ def plausible_correction(draft: str, candidate: str) -> bool:
     return True
 
 
-def katex_valid(latex: str) -> bool:
-    """Use the same KaTeX package as the app as the final syntax gate."""
-    script = (
-        "const k=require('katex');let s='';"
-        "process.stdin.on('data',d=>s+=d);"
-        "process.stdin.on('end',()=>{try{k.renderToString(s,{displayMode:true,"
-        "throwOnError:true,strict:'ignore',trust:false});process.exit(0)}catch(e){process.exit(1)}});"
-    )
+_KATEX_ONCE = (
+    "const k=require('katex');let s='';"
+    "process.stdin.on('data',d=>s+=d);"
+    "process.stdin.on('end',()=>{try{k.renderToString(s,{displayMode:true,"
+    "throwOnError:true,strict:'ignore',trust:false});process.exit(0)}catch(e){process.exit(1)}});"
+)
+# The same package and options, answering one JSON-encoded formula per line.
+_KATEX_WORKER = (
+    "const k=require('katex');"
+    "require('readline').createInterface({input:process.stdin}).on('line',l=>{let ok=0;"
+    "try{k.renderToString(JSON.parse(l),{displayMode:true,throwOnError:true,strict:'ignore',"
+    "trust:false});ok=1}catch(e){}process.stdout.write(ok+'\\n')});"
+)
+
+
+def _katex_valid_once(latex: str) -> bool:
     try:
         result = subprocess.run(
-            ["node", "-e", script],
+            ["node", "-e", _KATEX_ONCE],
             input=latex,
             text=True,
             capture_output=True,
             timeout=10,
             check=False,
+            cwd=ROOT,
         )
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+class KatexChecker:
+    """The app's KaTeX as the final syntax gate, kept running.
+
+    A fresh `node` for each check cost 56 ms, and one equation asks several
+    times over: the fast path, each candidate, the verifier's correction. The
+    answers are also remembered, since those questions repeat.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.process: subprocess.Popen | None = None
+        self.answers: OrderedDict[str, bool] = OrderedDict()
+
+    def _stop(self) -> None:
+        if self.process is not None:
+            try:
+                self.process.kill()
+            except OSError:
+                pass
+        self.process = None
+
+    def _ask(self, latex: str) -> bool | None:
+        for _ in range(2):
+            try:
+                if self.process is None or self.process.poll() is not None:
+                    self.process = subprocess.Popen(
+                        ["node", "-e", _KATEX_WORKER],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                        cwd=ROOT,
+                    )
+                assert self.process.stdin and self.process.stdout
+                self.process.stdin.write(json.dumps(latex) + "\n")
+                self.process.stdin.flush()
+                ready, _, _ = select.select([self.process.stdout], [], [], 10)
+                if not ready:
+                    raise TimeoutError("KaTeX did not answer")
+                reply = self.process.stdout.readline().strip()
+                if reply in ("0", "1"):
+                    return reply == "1"
+                raise OSError(f"unexpected KaTeX reply {reply!r}")
+            except (OSError, ValueError, TimeoutError, AssertionError):
+                self._stop()
+        return None
+
+    def valid(self, latex: str) -> bool:
+        with self.lock:
+            if latex in self.answers:
+                self.answers.move_to_end(latex)
+                return self.answers[latex]
+            answer = self._ask(latex)
+            if answer is None:
+                answer = _katex_valid_once(latex)
+            self.answers[latex] = answer
+            while len(self.answers) > 4096:
+                self.answers.popitem(last=False)
+            return answer
+
+
+_katex = KatexChecker()
+
+
+def katex_valid(latex: str) -> bool:
+    """Use the same KaTeX package as the app as the final syntax gate."""
+    return _katex.valid(latex)
 
 
 class Trace:
@@ -753,18 +856,26 @@ class Trace:
             # Every number the report shows is compared against one of these,
             # so they travel with the recording rather than being duplicated
             # in the tool that prints it.
-            "thresholds": {
-                "confidence": MIN_CONFIDENCE,
-                "localAgreement": LOCAL_AGREEMENT,
-                "cropConsensus": CROP_CONSENSUS,
-                "verifierAgreement": 0.55,
-                "visualScore": visual_thresholds()["score"],
-                "visualOriginalCoverage": visual_thresholds()["original"],
-                "visualRenderCoverage": visual_thresholds()["render"],
-                "visualWidthError": visual_thresholds()["width"],
-                "trustUncheckedScans": TRUST_UNCHECKED_SCANS,
-            },
+            "thresholds": policy(),
         }
+
+
+def policy() -> dict:
+    """Everything that decides whether a reading is accepted. The app keeps
+    this with each rejection and only asks again when it changes."""
+    visual = visual_thresholds()
+    return {
+        "revision": 2,
+        "confidence": MIN_CONFIDENCE,
+        "localAgreement": LOCAL_AGREEMENT,
+        "cropConsensus": CROP_CONSENSUS,
+        "verifierAgreement": 0.55,
+        "visualScore": visual["score"],
+        "visualOriginalCoverage": visual["original"],
+        "visualRenderCoverage": visual["render"],
+        "visualWidthError": visual["width"],
+        "trustUncheckedScans": TRUST_UNCHECKED_SCANS,
+    }
 
 
 def visual_thresholds() -> dict:
@@ -819,6 +930,7 @@ def health() -> dict:
         "corroboration": f"page text layer, agreement >= {LOCAL_AGREEMENT}",
         "visualVerification": "rendered LaTeX, bidirectional stroke coverage",
         "scannedPages": "draft trusted" if TRUST_UNCHECKED_SCANS else "verifier or two-crop consensus only",
+        "policy": policy(),
     }
 
 
@@ -859,7 +971,21 @@ def equation(body: OcrRequest) -> dict:
         verifier=VERIFIER_MODEL if verifier and verifier.enabled else None,
     )
 
-    tight_reading = recognizer.predict(image)
+    # Both readings are needed whatever the first one says when a verifier will
+    # weigh them both, when the reader asked for a recheck, or when there is no
+    # trusted text layer to settle the tight reading against. Then the two
+    # crops are read in one batch instead of one after the other.
+    context_raw: bytes | None = None
+    context: Image.Image | None = None
+    context_reading: str | None = None
+    both_needed = bool(body.contextImage) and bool(
+        body.forceRecheck or (verifier and verifier.enabled) or not trusted_text
+    )
+    if both_needed and BATCH_READINGS:
+        context_raw, context = decode_image(body.contextImage)
+        tight_reading, context_reading = recognizer.predict_many([image, context])
+    else:
+        tight_reading = recognizer.predict(image)
     tight_repaired = repair_latex(tight_reading)
     first_draft, first_number = separate_equation_number(tight_repaired)
     trace.step(
@@ -870,6 +996,9 @@ def equation(body: OcrRequest) -> dict:
         number=first_number,
     )
     drafts = [first_draft]
+    # Keep the observations even when their strings match. Deduplicating the
+    # candidate work must not erase evidence that both crops read identically.
+    crop_drafts = [first_draft]
     verification_raw = raw
     visual_cache: dict[tuple[str, str | None], object] = {}
     picture_cache: dict[str, str | None] = {}
@@ -900,8 +1029,12 @@ def equation(body: OcrRequest) -> dict:
     # earns that when the tight reading is doubtful. When the tight reading
     # already accounts for every character the page prints and nothing further
     # is going to look at the picture, there is nothing left for it to settle.
+    #
+    # This test used to require, as well, that no context crop had been sent.
+    # The app always sends one, so the tight reading was never allowed to
+    # settle anything and every equation paid for the second inference.
     settled = False
-    if not body.contextImage and not body.forceRecheck and not (verifier and verifier.enabled) and trusted_text:
+    if not body.forceRecheck and not (verifier and verifier.enabled) and trusted_text:
         settled_katex = katex_valid(first_draft)
         settled_agreement = page_agreement(first_draft, page_text) if settled_katex else 0.0
         settled_visual = (
@@ -931,11 +1064,14 @@ def equation(body: OcrRequest) -> dict:
             ),
         )
     if body.contextImage and not settled:
-        context_raw, context = decode_image(body.contextImage)
+        if context is None or context_raw is None:
+            context_raw, context = decode_image(body.contextImage)
         verification_raw = context_raw
-        context_reading = recognizer.predict(context)
+        if context_reading is None:
+            context_reading = recognizer.predict(context)
         context_repaired = repair_latex(context_reading)
         context_draft, context_number = separate_equation_number(context_repaired)
+        crop_drafts.append(context_draft)
         trace.step(
             "ocr-context",
             size=f"{context.width}x{context.height}",
@@ -1037,6 +1173,8 @@ def equation(body: OcrRequest) -> dict:
     # meaningfully more of what the page prints: it reaches into the lines
     # above and below, and what it finds there is as often a sentence as a
     # missing exponent.
+    consensus_score = reading_consensus(*crop_drafts) if len(crop_drafts) == 2 else 0.0
+    consensus = consensus_score >= CROP_CONSENSUS
     best = None
     for position, candidate in enumerate(drafts):
         source = "tight crop" if position == 0 else "context crop"
@@ -1056,6 +1194,10 @@ def equation(body: OcrRequest) -> dict:
         # reading that is mostly words, which is what a crop that caught a
         # heading or a sentence comes back as.
         preference = agreement + 0.35 * visual_match.score - 0.15 * prose_share(candidate)
+        corroborated = consensus or (trusted_text and agreement >= LOCAL_AGREEMENT)
+        admissible = visual_match.accepted and (
+            corroborated or (not trusted_text and TRUST_UNCHECKED_SCANS)
+        )
         trace.candidate(
             source,
             latex=candidate,
@@ -1064,22 +1206,23 @@ def equation(body: OcrRequest) -> dict:
             missing=page_shortfall(candidate, page_text) if trusted_text else "",
             prose=round(prose_share(candidate), 3),
             preference=round(preference, 3),
+            admissible=admissible,
             visual=visual_match.json(),
             render=picture(candidate),
         )
-        if best is None or preference > best[2] + (0.05 if position else 0):
-            best = (candidate, agreement, preference, visual_match)
+        # A high text-overlap score must not let a failed image comparison
+        # displace a candidate that actually passes every acceptance gate.
+        if (best is None or (admissible and not best[4]) or
+                (admissible == best[4] and preference > best[2] + (0.05 if position else 0))):
+            best = (candidate, agreement, preference, visual_match, admissible)
 
     if best:
-        candidate, agreement, _preference, visual_match = best
+        candidate, agreement, _preference, visual_match, admissible = best
         # Two independently framed crops reading the same thing is its own
         # corroboration, and needs no text layer at all — which is what a
         # scanned page amounts to, since its "text" is somebody else's OCR.
-        # Compared as characters rather than as strings: the two framings
-        # differ in spacing and in how much of the margin they include, and
-        # neither is a disagreement about the formula.
-        consensus_score = reading_consensus(drafts[0], drafts[1]) if len(drafts) > 1 else 0.0
-        consensus = consensus_score >= CROP_CONSENSUS
+        # Layout-only spacing differences may agree; changed scripts, symbol
+        # order, delimiters, case or accents must not count as corroboration.
         # A scanned page has no honest local check left: its text layer is a
         # guess and cannot referee another one. Two crops reading the same
         # formula still can. Beyond that it takes a model that can look at the
@@ -1089,7 +1232,7 @@ def equation(body: OcrRequest) -> dict:
         trace.step(
             "corroboration",
             chosen=candidate,
-            consensus=round(consensus_score, 3) if len(drafts) > 1 else None,
+            consensus=round(consensus_score, 3) if len(crop_drafts) > 1 else None,
             consensusPasses=consensus,
             agreement=round(agreement, 3) if trusted_text else None,
             agreementPasses=bool(trusted_text and agreement >= LOCAL_AGREEMENT),
@@ -1097,7 +1240,7 @@ def equation(body: OcrRequest) -> dict:
             trustUncheckedScans=TRUST_UNCHECKED_SCANS,
             corroborated=corroborated,
         )
-        if visual_match.accepted and (corroborated or (not trusted_text and TRUST_UNCHECKED_SCANS)):
+        if admissible:
             trace.decide("local corroboration", accepted=True, latex=candidate)
             return {
                 "latex": candidate,

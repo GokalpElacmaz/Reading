@@ -147,7 +147,7 @@ export default function AddScreen() {
       </Pressable>
 
       <Pressable onPress={pickTexFile} style={[styles.sourceRow, { borderColor: theme.line }]}>
-        <Text style={[styles.fileText, { color: theme.inkSoft }]}>Or open a TeX file directly</Text>
+        <Text style={[styles.fileText, { color: theme.inkSoft }]}>Or open TeX files or a ZIP project</Text>
       </Pressable>
 
       {error ? <Text style={[styles.error, { color: theme.accent }]}>{error}</Text> : null}

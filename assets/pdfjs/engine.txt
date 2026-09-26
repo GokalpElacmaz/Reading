@@ -211,7 +211,9 @@
    * no row of text crosses — so rows can be cut along it.
    */
   function findGutter(items, pageWidth) {
-    if (items.length < 40 || !pageWidth) return null;
+    // pdf.js often emits an entire visual line as one item, so short academic
+    // papers can have a reliable gutter with far fewer than forty runs.
+    if (items.length < 18 || !pageWidth) return null;
 
     var BINS = 240;
     var binWidth = pageWidth / BINS;
@@ -235,7 +237,10 @@
 
     // The gutter is where text is "hardly ever", not "never" — a full-width
     // title or a wide equation may reach across it.
-    var limit = Math.max(0, Math.floor(median * 0.08));
+    // A full-width section heading may cross an otherwise empty gutter once.
+    // Requiring literal zero coverage makes one heading erase the page's
+    // column structure.
+    var limit = Math.max(2, Math.floor(median * 0.08));
     var lo = Math.floor(BINS * 0.30);
     var hi = Math.ceil(BINS * 0.70);
     var best = null, start = -1;
@@ -251,7 +256,15 @@
     if (!best) return null;
 
     var span = (best.e - best.s + 1) * binWidth;
-    if (span < pageWidth * 0.018) return null;
+    // Bin rounding consumes roughly one bin from each edge of a narrow TeX
+    // gutter, leaving about 5pt measurable from a real 10pt separation.
+    if (span < pageWidth * 0.0075) return null;
+    var leftItems = 0, rightItems = 0;
+    for (i = 0; i < items.length; i++) {
+      if (items[i].x + items[i].w <= best.s * binWidth) leftItems++;
+      if (items[i].x >= (best.e + 1) * binWidth) rightItems++;
+    }
+    if (leftItems < 5 || rightItems < 5) return null;
     return {
       start: best.s * binWidth,
       end: (best.e + 1) * binWidth,
@@ -600,6 +613,10 @@
           if (a === b) continue;
           var B = ls[b];
           if (B.math || B.text.length < 20) continue;
+          // Sharing a baseline across columns does not make a display part
+          // of that sentence. Allow a half-glyph gap for a script at its end.
+          var xGap = Math.max(A.x0, B.x0) - Math.min(A.x1, B.x1);
+          if (xGap > Math.max(A.size, B.size) * 0.5) continue;
           var overlap = Math.min(A.bottom, B.bottom) - Math.max(A.top, B.top);
           var span = Math.min(A.bottom - A.top, B.bottom - B.top);
           if (span > 0 && overlap / span > 0.35) {
@@ -1435,6 +1452,7 @@
         blocks.push({
           t: 'figure', s: '', p: e.page, r: e.fig,
           a: (e.fig.w / Math.max(0.01, e.fig.h)) * aspectOfPage(e.page),
+          origin: { page: e.page, confidence: 0.82, reason: 'PDF drawing region' },
         });
         continue;
       }
@@ -1463,7 +1481,7 @@
 
       var isDisplay = L.math
         ? L.text.length < 420 && !proseShaped
-        : fontlessMaths && displayByLayout(L, band, bodySize);
+        : (fontlessMaths || realWords(L.text) === 0) && displayByLayout(L, band, bodySize);
 
       if (isDisplay && !level) {
         var pgm = pageByNum(pages, e.page);
@@ -1596,6 +1614,7 @@
             i = k2 - 1;
             blocks.push({
               t: 'math', s: '', p: e.page, r: eqRect,
+              origin: { page: e.page, confidence: 0.86, reason: 'math font and display geometry' },
               raw: cleanText(rawParts.join(' ')).slice(0, 400),
               // How many baselines `raw` was assembled from. One row is the
               // equation read left to right and can stand in for it; several
@@ -1649,7 +1668,15 @@
 
       if (level) {
         flush();
-        blocks.push({ t: level, s: L.text, p: e.page });
+        blocks.push({
+          t: level, s: L.text, p: e.page,
+          origin: {
+            page: e.page,
+            band: { left: band.left, right: band.right },
+            confidence: outlineTitles[normKey(L.text)] ? 0.98 : 0.78,
+            reason: outlineTitles[normKey(L.text)] ? 'PDF outline match' : 'font size and heading shape',
+          },
+        });
         continue;
       }
 
@@ -1657,7 +1684,15 @@
       var isCaption = CAPTION_START.test(L.text) && L.size <= bodySize * 1.08;
 
       var start = function () {
-        cur = { t: isList ? 'list' : isCaption ? 'caption' : 'p', s: L.text, p: e.page };
+        cur = {
+          t: isList ? 'list' : isCaption ? 'caption' : 'p', s: L.text, p: e.page,
+          origin: {
+            page: e.page,
+            band: { left: band.left, right: band.right },
+            confidence: pageByNum(pages, e.page).twoCol ? 0.8 : 0.9,
+            reason: pageByNum(pages, e.page).twoCol ? 'column band order' : 'page flow order',
+          },
+        };
         appendInlineRuns(cur, L, pageByNum(pages, e.page), false);
         curMeta = { last: L, left: L.x0, right: L.x1, bandLeft: band.left, size: L.size };
       };
@@ -1822,6 +1857,10 @@
       // else's OCR under it looks like. Its characters are a guess, so they
       // cannot be used to check one.
       ocrText: fontlessMaths,
+      diagnostics: {
+        twoColumnPages: pages.filter(function (page) { return !!page.twoCol; }).map(function (page) { return page.num; }),
+        lowConfidencePages: pages.filter(function (page) { return !page.twoCol && page.lines.length > 24; }).map(function (page) { return page.num; }),
+      },
     };
   }
 
@@ -2107,9 +2146,18 @@
     try { canvas.width = canvas.height = 0; } catch (e) {}
   }
 
+  // The engine serializes renders. Retain just the last page's operator list
+  // so tight/context crops and neighbouring equations reuse parsed drawings.
+  // Switching pages releases the old one; PDFDocumentProxy.destroy releases
+  // the final page when the document is closed. No raster canvases are kept.
+  var renderedPages = new WeakMap();
+
   function renderRegion(pdf, o) {
     var makeCanvas = o.createCanvas;
     return pdf.getPage(o.page).then(function (page) {
+      var previous = renderedPages.get(pdf);
+      if (previous && previous !== page) previous.cleanup();
+      renderedPages.set(pdf, page);
       var base = page.getViewport({ scale: 1 });
       var scale = o.targetPx / Math.max(1, o.w * base.width);
       scale = Math.max(0.2, Math.min(scale, 6));
@@ -2131,12 +2179,14 @@
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, cw, ch);
 
-      return page.render({
-        canvasContext: ctx,
-        viewport: vp,
-        background: '#ffffff',
-        transform: [1, 0, 0, 1, -o.x * vp.width, -o.y * vp.height],
-      }).promise.then(function () {
+      return Promise.resolve().then(function () {
+        return page.render({
+          canvasContext: ctx,
+          viewport: vp,
+          background: '#ffffff',
+          transform: [1, 0, 0, 1, -o.x * vp.width, -o.y * vp.height],
+        }).promise;
+      }).then(function () {
         // A region cut from the text layout is mostly margin: a centred
         // equation occupies a fraction of its column. Crop to the actual ink
         // so it fills the width it is given on the phone.
@@ -2164,9 +2214,13 @@
         }
 
         var url = canvas.toDataURL('image/jpeg', o.quality || 0.72);
-        release(canvas);
-        page.cleanup();
         return { url: url, w: cw, h: ch };
+      }).catch(function (error) {
+        page.cleanup();
+        renderedPages.delete(pdf);
+        throw error;
+      }).finally(function () {
+        release(canvas);
       });
     });
   }
@@ -2199,7 +2253,7 @@
   try { window.Worker = undefined; } catch (e) {}
   pdfjsLib.GlobalWorkerOptions.workerSrc = '';
 
-  var incoming = {};     // jobId -> array of base64 chunks
+  var incoming = {};     // document key -> decoded byte chunks
   var pdf = null;        // currently open document
   var pdfKey = null;
   var CHUNK = 48 * 1024; // outgoing message size
@@ -2229,19 +2283,29 @@
   }
 
   var API = {
-    begin: function (key) { incoming[key] = []; },
-    chunk: function (key, s) { (incoming[key] || (incoming[key] = [])).push(s); },
+    begin: function (key) { incoming[key] = { parts: [], size: 0 }; },
+    chunk: function (key, s) {
+      var transfer = incoming[key] || (incoming[key] = { parts: [], size: 0 });
+      var bytes = b64ToBytes(s);
+      transfer.parts.push(bytes);
+      transfer.size += bytes.length;
+    },
 
     open: function (id, key) {
-      var parts = incoming[key] || [];
+      var transfer = incoming[key] || { parts: [], size: 0 };
       incoming[key] = null;
       delete incoming[key];
       (async function () {
         try {
           if (pdf && pdfKey === key) { post({ k: 'done', id: id, pages: pdf.numPages }); return; }
           if (pdf) { try { await pdf.destroy(); } catch (e) {} pdf = null; pdfKey = null; }
-          var bytes = b64ToBytes(parts.join(''));
-          parts = null;
+          var bytes = new Uint8Array(transfer.size);
+          var offset = 0;
+          for (var i = 0; i < transfer.parts.length; i++) {
+            bytes.set(transfer.parts[i], offset);
+            offset += transfer.parts[i].length;
+          }
+          transfer = null;
           pdf = await pdfjsLib.getDocument({
             data: bytes,
             isEvalSupported: false,

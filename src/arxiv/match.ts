@@ -40,12 +40,42 @@ const SYMBOL: Record<string, string> = {
 const COMMAND = /\\([A-Za-z]+)\s*/g;
 const NOISE = /[\s{}$&\\,;:!~^_()[\]|'"]/g;
 
-function signature(value: string): string {
+function signature(value: string, limit = 160): string {
   return value
     .replace(COMMAND, (_, name: string) => SYMBOL[name] ?? ' ')
     .replace(NOISE, '')
     .toLowerCase()
-    .slice(0, 160);
+    .slice(0, limit);
+}
+
+/**
+ * How much two spellings of one formula share, 0..1: LaTeX against the glyphs
+ * a page set, or LaTeX against LaTeX. Compatibility-decomposed first, because
+ * extraction reads `R³` where the LaTeX says `R^{3}`.
+ */
+export function characterAgreement(a: string, b: string): number {
+  return similarity(bag(a), bag(b));
+}
+
+/** How much of `part`'s characters `whole` accounts for, 0..1. */
+export function characterContainment(part: string, whole: string): number {
+  const small = bag(part);
+  if (!small) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of bag(whole)) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let shared = 0;
+  for (const ch of small) {
+    const n = counts.get(ch) ?? 0;
+    if (n > 0) {
+      counts.set(ch, n - 1);
+      shared++;
+    }
+  }
+  return shared / small.length;
+}
+
+function bag(value: string): string {
+  return signature(value.normalize('NFKD'), Infinity);
 }
 
 /** Overlap of two character bags, 0..1 — order-insensitive and cheap. */

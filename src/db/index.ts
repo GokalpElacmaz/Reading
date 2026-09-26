@@ -20,6 +20,9 @@ export type DocRow = {
   finished_at: number | null;
   archived: number;
   error: string | null;
+  content_hash: string | null;
+  byte_size: number | null;
+  source_kind: 'pdf' | 'tex' | null;
 };
 
 export type Highlight = {
@@ -57,7 +60,10 @@ CREATE TABLE IF NOT EXISTS documents (
   pos_section        TEXT,
   finished_at        INTEGER,
   archived           INTEGER NOT NULL DEFAULT 0,
-  error              TEXT
+  error              TEXT,
+  content_hash       TEXT,
+  byte_size          INTEGER,
+  source_kind        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS highlights (
@@ -87,6 +93,16 @@ export async function getDb(): Promise<SQLite.SQLiteDatabase> {
     dbPromise = (async () => {
       const db = await SQLite.openDatabaseAsync('reading.db');
       await db.execAsync(SCHEMA);
+      // Add identity columns to libraries created before content-addressed
+      // imports. SQLite has no ADD COLUMN IF NOT EXISTS, so inspect first.
+      const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(documents)');
+      const names = new Set(columns.map((column) => column.name));
+      if (!names.has('content_hash')) await db.execAsync('ALTER TABLE documents ADD COLUMN content_hash TEXT');
+      if (!names.has('byte_size')) await db.execAsync('ALTER TABLE documents ADD COLUMN byte_size INTEGER');
+      if (!names.has('source_kind')) await db.execAsync('ALTER TABLE documents ADD COLUMN source_kind TEXT');
+      await db.execAsync(
+        'CREATE UNIQUE INDEX IF NOT EXISTS documents_content_identity ON documents(source_kind, content_hash, byte_size) WHERE content_hash IS NOT NULL'
+      );
       try {
         await db.execAsync(
           `CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
@@ -111,14 +127,52 @@ export async function insertDocument(row: {
   title: string;
   author?: string | null;
   addedAt: number;
+  contentHash?: string;
+  byteSize?: number;
+  sourceKind?: 'pdf' | 'tex';
 }) {
   const db = await getDb();
   await db.runAsync(
-    `INSERT OR REPLACE INTO documents (id, title, author, status, added_at) VALUES (?, ?, ?, 'pending', ?)`,
+    `INSERT OR REPLACE INTO documents
+       (id, title, author, status, added_at, content_hash, byte_size, source_kind)
+     VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)`,
     row.id,
     row.title,
     row.author ?? null,
-    row.addedAt
+    row.addedAt,
+    row.contentHash ?? null,
+    row.byteSize ?? null,
+    row.sourceKind ?? null
+  );
+}
+
+export async function getDocumentByIdentity(
+  sourceKind: 'pdf' | 'tex',
+  contentHash: string,
+  byteSize: number
+): Promise<DocRow | null> {
+  const db = await getDb();
+  return await db.getFirstAsync<DocRow>(
+    'SELECT * FROM documents WHERE source_kind = ? AND content_hash = ? AND byte_size = ?',
+    sourceKind,
+    contentHash,
+    byteSize
+  );
+}
+
+export async function setDocumentIdentity(
+  id: string,
+  sourceKind: 'pdf' | 'tex',
+  contentHash: string,
+  byteSize: number
+) {
+  const db = await getDb();
+  await db.runAsync(
+    'UPDATE documents SET source_kind = ?, content_hash = ?, byte_size = ? WHERE id = ?',
+    sourceKind,
+    contentHash,
+    byteSize,
+    id
   );
 }
 

@@ -2,8 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { Image, Pressable, StyleSheet, View } from 'react-native';
 
 import { figureBus } from '../library/figureBus';
+import { usePdfEngine } from '../pdf/PdfEngine';
 import { FIGURE_RENDER_PX, type Block } from '../pdf/types';
-import { figureFile } from '../storage/paths';
+import { figureFile, sourceFile, writeBase64 } from '../storage/paths';
 import { useTheme } from '../theme';
 
 /**
@@ -40,6 +41,7 @@ export function Figure({
   onPress?: () => void;
 }) {
   const theme = useTheme();
+  const engine = usePdfEngine();
   const [uri, setUri] = useState<string | null>(null);
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
 
@@ -53,8 +55,25 @@ export function Figure({
       return false;
     };
     if (check()) return;
-    return figureBus.on(docId, index, check);
-  }, [docId, index]);
+    const unsubscribe = figureBus.on(docId, index, check);
+    let cancelled = false;
+    if (block.r && sourceFile(docId).exists) {
+      void engine
+        .renderRegion(docId, block.p, block.r, FIGURE_RENDER_PX, 0.84)
+        .then((base64) => {
+          if (cancelled) return;
+          const file = figureFile(docId, index);
+          writeBase64(file, base64);
+          setUri(file.uri);
+          figureBus.emit(docId, index);
+        })
+        .catch((error) => console.warn('[figure] render failed', docId, index, error));
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [block.p, block.r, docId, engine, index]);
 
   useEffect(() => {
     if (!uri) return;
@@ -71,8 +90,6 @@ export function Figure({
     };
   }, [uri]);
 
-  // Figure generation is intentionally disabled while equation conversion is
-  // being prioritized. Previously cached figures may still be displayed.
   if (!uri) return null;
 
   const fallbackAspect = block.a && block.a > 0.05 && block.a < 40 ? block.a : 1.4;

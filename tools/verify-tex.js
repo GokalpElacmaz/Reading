@@ -26,6 +26,8 @@ function build() {
       'src/tex/document.ts',
       'src/tex/text.ts',
       'src/tex/macros.ts',
+      '--ignoreConfig',
+      '--ignoreDeprecations', '6.0',
       '--outDir', OUT,
       '--module', 'commonjs',
       '--target', 'es2020',

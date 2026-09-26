@@ -1,0 +1,43 @@
+\pdfinfoomitdate=1
+\pdftrailerid{}
+\documentclass[10pt]{article}
+\usepackage{amsmath,amssymb,graphicx,multicol}
+\title{Reading Pipeline Fixture}
+\author{Fixture Author}
+\date{Stable fixture}
+\begin{document}
+\maketitle
+\section{Single-column prose}
+This paragraph is deliberately long enough to test line joining. A useful reading view must combine successive visual lines into one semantic paragraph while preserving punctuation, spacing, and the order in which the author intended the sentences to be read.
+
+The second paragraph provides a stable boundary. It must not be merged with the preceding paragraph merely because both use the same font and indentation.
+
+\begin{equation}\label{eq:energy}
+E = mc^2 + \int_0^1 \frac{x^2}{1+x}\,dx.
+\end{equation}
+
+\newpage
+\section{Two-column reading order}
+\begin{multicols}{2}
+The left column begins with alpha and continues through several lines. The extractor should finish this column before moving to the right column. This sentence exists to make that ordering measurable and stable.
+
+The left column ends with omega.
+\columnbreak
+The right column begins with beta. Interleaving this sentence with the left column is a reading-order failure.
+
+\begin{equation}
+\sum_{n=1}^{\infty}\frac{1}{n^2}=\frac{\pi^2}{6}.
+\end{equation}
+The right column ends with gamma.
+\end{multicols}
+
+\newpage
+\section{Table and rotation}
+\begin{center}
+\begin{tabular}{lrr}\hline
+Item & Before & After\\\hline
+Paragraphs & 4 & 4\\
+Equations & 2 & 2\\\hline
+\end{tabular}
+\end{center}
+\end{document}

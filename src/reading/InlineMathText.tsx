@@ -4,9 +4,8 @@ import { Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 
 import { figureBus } from '../library/figureBus';
-import { readLayout } from '../library/documents';
 import { installMathRenderer } from '../math/assets';
-import { getRecognition } from '../math/results';
+import { getRecognition, runAnchor } from '../math/results';
 import type { Block, InlineRun } from '../pdf/types';
 
 function renderRuns(runs: InlineRun[]) {
@@ -23,6 +22,15 @@ function renderRuns(runs: InlineRun[]) {
   });
 }
 
+/** The block's runs, with any verified recognition that has landed for them. */
+function withRecognitions(docId: string, block: Block): InlineRun[] {
+  return (block.runs ?? []).map((run) => {
+    if (run.t !== 'math' || run.latex) return run;
+    const stored = getRecognition(docId, runAnchor(run));
+    return stored?.verified ? { ...run, latex: stored.latex, latexConfidence: stored.confidence } : run;
+  });
+}
+
 export function InlineMathText(props: {
   docId: string; index: number; block: Block; width: number;
   fontSize: number; lineHeight: number; fontFamily?: TextStyle['fontFamily']; color: string;
@@ -32,31 +40,27 @@ export function InlineMathText(props: {
   const web = useRef<WebView>(null);
   const [uri, setUri] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [runs, setRuns] = useState(props.block.runs ?? []);
+  const [runs, setRuns] = useState(() => withRecognitions(props.docId, props.block));
   const [height, setHeight] = useState(props.lineHeight * 2);
   const payload = useMemo(() => renderRuns(runs), [runs]);
+  // Most paragraphs a PDF yields hold notation that is already characters and
+  // is never sent for recognition, so until one of their runs has LaTeX there
+  // is nothing to typeset. A WebView behind each of them — 419 in one 77-page
+  // review — is what made such a paper heavy to scroll. They are native text
+  // until their first formula lands.
+  const typeset = runs.some((run) => run.t === 'math' && !!run.latex);
 
-  useEffect(() => { installMathRenderer().then(setUri).catch(() => undefined); }, []);
   useEffect(() => {
-    const refresh = () => {
-      const next = readLayout(props.docId)?.blocks[props.index]?.runs;
-      if (next) {
-        setRuns(
-          next.map((run, runIndex) => {
-            if (run.t !== 'math' || run.latex) return run;
-            const stored = getRecognition(props.docId, props.index, runIndex);
-            return stored?.verified
-              ? { ...run, latex: stored.latex, latexConfidence: stored.confidence }
-              : run;
-          })
-        );
-      }
-    };
+    if (!typeset) return;
+    installMathRenderer().then(setUri).catch(() => undefined);
+  }, [typeset]);
+  useEffect(() => {
     // Pick up results completed while this virtualized row was off-screen,
     // then continue receiving each newly verified inline equation.
+    const refresh = () => setRuns(withRecognitions(props.docId, props.block));
     refresh();
     return figureBus.on(props.docId, props.index, refresh);
-  }, [props.docId, props.index]);
+  }, [props.block, props.docId, props.index]);
   useEffect(() => {
     if (!loaded || !uri) return;
     web.current?.injectJavaScript(
@@ -64,7 +68,7 @@ export function InlineMathText(props: {
     );
   }, [loaded, payload, props.color, props.fontFamily, props.fontSize, props.lineHeight, props.macros, props.width, uri]);
 
-  if (!uri) {
+  if (!typeset || !uri) {
     return (
       <Text
         style={{

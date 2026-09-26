@@ -46,6 +46,35 @@ export function shouldRecognizeInlineMath(source: string | undefined): boolean {
  */
 let reachableAt = 0;
 let reachable = false;
+let service: string | null = null;
+
+export function resetMathOcrReachability() {
+  reachableAt = 0;
+  reachable = false;
+}
+
+/**
+ * The service as it last described itself — model, verifier, thresholds — or
+ * null when it is not reachable. Stored with every rejection, so an equation
+ * is only sent again when the service that would read it has changed.
+ */
+export function mathOcrService(): string | null {
+  return reachable ? service : null;
+}
+
+/** JSON with sorted keys, so the same policy always reads the same. */
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .filter((key) => key !== 'ready')
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stable(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
 
 export async function mathOcrReachable(): Promise<boolean> {
   if (!ENDPOINT) return false;
@@ -56,6 +85,7 @@ export async function mathOcrReachable(): Promise<boolean> {
     const health = ENDPOINT.replace(/\/v1\/equation$/, '/health');
     const res = await fetch(health, { signal: controller.signal });
     reachable = res.ok;
+    if (res.ok) service = stable(await res.json().catch(() => null));
   } catch {
     reachable = false;
   } finally {

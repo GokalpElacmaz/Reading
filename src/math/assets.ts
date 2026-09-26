@@ -1,7 +1,10 @@
 import { Asset } from 'expo-asset';
 import { Directory, File, Paths } from 'expo-file-system';
 
-const BUILD = 16;
+import { fnv1a } from '../util/hash';
+
+const KATEX_JS: number = require('../../assets/katex/katex.min.txt');
+const KATEX_CSS: number = require('../../assets/katex/katex.min.css.txt');
 
 const FONT_ASSETS: [string, number][] = [
   ['KaTeX_AMS-Regular.woff2', require('../../assets/katex/fonts/KaTeX_AMS-Regular.woff2.txt')],
@@ -89,6 +92,19 @@ window.drawRich=async function(runs,color,size,width,lineHeight,fontFamily,macro
 
 let cached: Promise<string> | null = null;
 
+/**
+ * What the installed renderer was built from — the page above and each asset —
+ * instead of a build number bumped by hand whenever the page changed.
+ */
+async function rendererStamp(): Promise<string> {
+  const parts = [fnv1a(HTML)];
+  for (const mod of [KATEX_JS, KATEX_CSS]) {
+    parts.push(Asset.fromModule(mod).hash ?? fnv1a(await (await loadAsset(mod)).text()));
+  }
+  for (const [name, mod] of FONT_ASSETS) parts.push(Asset.fromModule(mod).hash ?? name);
+  return parts.join(':');
+}
+
 async function loadAsset(module: number) {
   const [asset] = await Asset.loadAsync(module);
   if (!asset.localUri && !asset.uri) throw new Error('math asset unavailable');
@@ -107,13 +123,11 @@ export function installMathRenderer(): Promise<string> {
     if (!dir.exists) dir.create({ intermediates: true });
     const fonts = new Directory(dir, 'fonts');
     if (!fonts.exists) fonts.create({ intermediates: true });
+    const expected = await rendererStamp();
     const stamp = new File(dir, 'build.txt');
     const html = new File(dir, 'index.html');
-    if (!stamp.exists || !html.exists || stamp.textSync() !== String(BUILD)) {
-      const [js, css] = await Promise.all([
-        loadAsset(require('../../assets/katex/katex.min.txt')),
-        loadAsset(require('../../assets/katex/katex.min.css.txt')),
-      ]);
+    if (!stamp.exists || !html.exists || stamp.textSync() !== expected) {
+      const [js, css] = await Promise.all([loadAsset(KATEX_JS), loadAsset(KATEX_CSS)]);
       const copies: Promise<unknown>[] = [
         copyAsset(Promise.resolve(js), new File(dir, 'katex.min.js')),
         copyAsset(Promise.resolve(css), new File(dir, 'katex.min.css')),
@@ -123,7 +137,7 @@ export function installMathRenderer(): Promise<string> {
       if (html.exists) html.delete();
       if (stamp.exists) stamp.delete();
       html.create(); html.write(HTML);
-      stamp.create(); stamp.write(String(BUILD));
+      stamp.create(); stamp.write(expected);
     }
     return html.uri;
   })().catch((error) => { cached = null; throw error; });

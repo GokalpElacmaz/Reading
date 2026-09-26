@@ -30,6 +30,7 @@ import {
   type Highlight,
 } from '../../src/db';
 import { readLayout } from '../../src/library/documents';
+import { decodeFailure } from '../../src/library/errors';
 import { useLibrary, type JobState } from '../../src/library/LibraryProvider';
 import type { Block, ExtractedDoc } from '../../src/pdf/types';
 import { Figure } from '../../src/reading/Figure';
@@ -460,9 +461,26 @@ export default function ReadScreen() {
   }
 
   if (phase === 'failed') {
+    const failure = decodeFailure(doc?.error);
     return (
       <View style={[styles.center, { backgroundColor: theme.paper }]}>
         <Text style={[styles.centerText, { color: theme.inkSoft }]}>This one would not open.</Text>
+        {failure ? (
+          <Text style={[styles.centerText, { color: theme.inkFaint }]}>
+            {failure.stage}: {failure.message}
+          </Text>
+        ) : null}
+        {doc && failure?.retryable ? (
+          <Pressable
+            onPress={() => {
+              setPhase('loading');
+              void library.ensureProcessed(docId);
+            }}
+            hitSlop={10}
+          >
+            <Text style={[styles.centerLink, { color: theme.accent }]}>Retry</Text>
+          </Pressable>
+        ) : null}
         <Pressable onPress={() => router.back()} hitSlop={10}>
           <Text style={[styles.centerLink, { color: theme.accent }]}>Go back</Text>
         </Pressable>
@@ -536,7 +554,7 @@ export default function ReadScreen() {
           them takes a long time — but the prose is already here, and every
           equation drops into place as its own result arrives. */}
       {job && (job.phase === 'source' || job.phase === 'text' || job.phase === 'equations') ? (
-        <View
+        <Pressable
           style={[
             styles.working,
             {
@@ -545,15 +563,16 @@ export default function ReadScreen() {
               borderColor: theme.line,
             },
           ]}
-          pointerEvents="none"
+          pointerEvents={job.blocked ? 'auto' : 'none'}
+          onPress={job.blocked ? () => library.retryEquations(docId) : undefined}
         >
           {/* Nothing is turning when nothing is being converted. A spinner over
               a stopped pass is the thing that made this look like a hang. */}
           {job.blocked ? null : <ActivityIndicator size="small" color={theme.inkFaint} />}
           <Text style={[styles.workingText, { color: theme.inkFaint }]} numberOfLines={2}>
-            {jobLabel(job)}
+            {jobLabel(job)}{job.blocked ? ' · tap to retry' : ''}
           </Text>
-        </View>
+        </Pressable>
       ) : null}
 
       {/* progress hairline — continuation, not a scoreboard */}

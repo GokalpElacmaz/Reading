@@ -18,17 +18,25 @@ import {
   setDocStatus,
 } from '../db';
 import { usePdfEngine } from '../pdf/PdfEngine';
-import type { ExtractedDoc } from '../pdf/types';
+import { LAYOUT_VERSION, type ExtractedDoc } from '../pdf/types';
 import {
   mathOcrConfigured,
   mathOcrReachable,
+  mathOcrService,
+  resetMathOcrReachability,
   recognizeEquation,
   shouldRecognizeInlineMath,
 } from '../math/ocr';
 import {
+  adoptIndexedRecognitions,
   applyRecognitions,
+  blockAnchor,
   discardLegacyRecognitions,
-  saveRecognition,
+  markRecognitionJobsPending,
+  recognitionOutstanding,
+  recordRecognition,
+  runAnchor,
+  type RecognitionAnchor,
 } from '../math/results';
 import {
   arxivTexFile,
@@ -50,12 +58,14 @@ import { buildDocFromTex } from '../tex/document';
 import {
   ingestFile,
   ingestFromUrl,
-  ingestTexFile,
+  ingestTexFiles,
   readLayout,
+  readLayoutBlocks,
   titleFromFilename,
   type ImportOutcome,
 } from './documents';
 import { figureBus } from './figureBus';
+import { encodeFailure } from './errors';
 
 export type JobState = {
   phase: 'source' | 'text' | 'figures' | 'equations';
@@ -85,6 +95,7 @@ type LibraryApi = {
   ingest(uri: string, name: string): Promise<ImportOutcome>;
   ingestArxiv(paper: ArxivPaper): Promise<ImportOutcome>;
   ensureProcessed(docId: string): Promise<void>;
+  retryEquations(docId: string): void;
   /** Immediately rerender and reverify one PDF equation at higher quality. */
   reevaluateEquation(docId: string, blockIndex: number): Promise<boolean>;
   jobs: Record<string, JobState>;
@@ -192,11 +203,15 @@ function applySourceEquations(doc: ExtractedDoc, files: SourceFile[]) {
 }
 
 type Pending =
-  | { kind: 'block'; block: number }
-  | { kind: 'run'; block: number; run: number };
+  | { kind: 'block'; block: number; anchor: RecognitionAnchor }
+  | { kind: 'run'; block: number; run: number; anchor: RecognitionAnchor };
 
-/** Notation still waiting to be turned into LaTeX, display equations first. */
-function pendingRecognition(doc: ExtractedDoc) {
+/**
+ * Notation still waiting to be turned into LaTeX, display equations first.
+ * `service` is the recognition service's current fingerprint, if known: an
+ * equation it has already rejected is not sent to it again.
+ */
+function pendingRecognition(docId: string, doc: ExtractedDoc, service: string | null) {
   const pending: Pending[] = [];
   // Display equations first, all of them, before any inline notation. They are
   // the ones the reader is waiting on — a paper's argument is carried by its
@@ -204,13 +219,15 @@ function pendingRecognition(doc: ExtractedDoc) {
   // behind three hundred inline fragments.
   const inline: Pending[] = [];
   doc.blocks.forEach((block, blockIndex) => {
-    if (block.t === 'math' && !block.latex && block.r) {
-      pending.push({ kind: 'block', block: blockIndex });
+    const anchor = block.latex ? null : blockAnchor(block);
+    if (anchor && recognitionOutstanding(docId, anchor, service)) {
+      pending.push({ kind: 'block', block: blockIndex, anchor });
     }
     block.runs?.forEach((run, runIndex) => {
-      if (run.t !== 'math' || run.latex || !run.r) return;
-      if (shouldRecognizeInlineMath(run.source)) {
-        inline.push({ kind: 'run', block: blockIndex, run: runIndex });
+      if (run.t !== 'math' || run.latex || !shouldRecognizeInlineMath(run.source)) return;
+      const at = runAnchor(run);
+      if (at && recognitionOutstanding(docId, at, service)) {
+        inline.push({ kind: 'run', block: blockIndex, run: runIndex, anchor: at });
       }
     });
   });
@@ -280,6 +297,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       await setDocStatus(docId, 'processing');
       refresh();
 
+      // Recognitions saved by block index refer to the layout on disk right
+      // now. Anchor them to it before anything below can rewrite it.
+      adoptIndexedRecognitions(docId, readLayoutBlocks(docId));
+
       // Resuming an interrupted import must not start over: re-extracting
       // would rewrite the layout and throw away every equation already
       // recognised. Reuse what is on disk and go straight to the notation.
@@ -329,8 +350,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
               extracted = await engine.extract(docId, ({ page, total }) =>
                 setJob(docId, { phase: 'text', page, total })
               );
+              // The engine is a separately installed script. If it is not the
+              // one this reader was built with, every layout it writes is
+              // rejected on load, and the reader would wait for ever on a
+              // layout that never becomes readable. Say so instead.
+              if (extracted.version !== LAYOUT_VERSION) {
+                throw new Error(
+                  `the installed PDF engine writes layout ${extracted.version}; this reader reads ${LAYOUT_VERSION}`
+                );
+              }
             } catch (e: any) {
-              await setDocStatus(docId, 'failed', String(e?.message ?? e));
+              await setDocStatus(docId, 'failed', encodeFailure('layout', e));
               setJob(docId, null);
               refresh();
               return;
@@ -409,13 +439,28 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         refresh();
         return;
       }
-      const outstanding = pendingRecognition(doc);
+      // What is outstanding by what is already known. A document whose every
+      // equation is settled never waits on a probe.
+      let outstanding = pendingRecognition(docId, doc, mathOcrService());
       if (!outstanding.length) {
         setJob(docId, null);
         refresh();
         return;
       }
-      if (!mathOcrConfigured() || !(await mathOcrReachable())) {
+      // One probe first: if nothing is listening — the usual case on a phone
+      // whose Mac is asleep — the whole pass is skipped rather than each
+      // equation waiting out its own timeout. The probe also reports the
+      // service's policy, which decides whether an old rejection still stands.
+      const reachable = mathOcrConfigured() && (await mathOcrReachable());
+      const service = mathOcrService();
+      outstanding = pendingRecognition(docId, doc, service);
+      markRecognitionJobsPending(docId, outstanding.map((target) => target.anchor));
+      if (!outstanding.length) {
+        setJob(docId, null);
+        refresh();
+        return;
+      }
+      if (!reachable) {
         setJob(docId, {
           phase: 'equations',
           page: 0,
@@ -431,69 +476,60 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         const target = outstanding[position];
         setJob(docId, { phase: 'equations', page: position + 1, total, slow: true });
 
-        if (target.kind === 'block') {
-          const block = doc.blocks[target.block];
-          if (!block.r) continue;
-          try {
-            console.info('[math] rendering block', target.block, 'page', block.p);
-            const image = await engine.renderRegion(docId, block.p, block.r, 800, 0.82);
-            const context = await engine.renderRegion(
-              docId,
-              block.p,
-              paddedRegion(block.r, 0.01, 1.25, 0.025),
-              960,
-              0.92
-            );
-            console.info('[math] submitting block', target.block);
-            const recognized = await recognizeEquation(image, context, block.raw, doc.ocrText);
-            if (!recognized) {
-              console.info('[math] rejected block', target.block);
-              continue;
-            }
-            saveRecognition(docId, target.block, recognized);
-            if (!recognized.verified) {
-              console.info('[math] retained unverified block', target.block);
-              continue;
-            }
-            block.latex = recognized.latex;
-            block.latexConfidence = recognized.confidence;
-            figureBus.emit(docId, target.block);
-            console.info('[math] accepted block', target.block);
-          } catch (e) {
-            console.warn('[math] block', target.block, String((e as any)?.message ?? e));
-          }
-          continue;
-        }
-
-        const run = doc.blocks[target.block].runs?.[target.run];
-        if (!run || run.t !== 'math' || !run.r || run.p == null) continue;
+        const block = doc.blocks[target.block];
+        const run = target.kind === 'run' ? block.runs?.[target.run] : undefined;
+        // A display equation and an inline run are framed differently: a run
+        // is a few glyphs inside a sentence, so its context reaches further
+        // sideways and less far up and down.
+        const crop =
+          target.kind === 'block'
+            ? block.r && {
+                page: block.p,
+                region: block.r,
+                text: block.raw,
+                px: 800,
+                quality: 0.82,
+                context: paddedRegion(block.r, 0.01, 1.25, 0.025),
+                contextPx: 960,
+              }
+            : run?.t === 'math' &&
+              run.r &&
+              run.p != null && {
+                page: run.p,
+                region: run.r,
+                text: run.source,
+                px: 480,
+                quality: 0.9,
+                context: paddedRegion(run.r, 0.45, 0.65),
+                contextPx: 560,
+              };
+        if (!crop) continue;
+        const label = target.kind === 'block' ? `block ${target.block}` : `inline ${target.block}:${target.run}`;
         try {
-          console.info('[math] rendering inline', target.block, target.run, 'page', run.p);
-          const image = await engine.renderRegion(docId, run.p, run.r, 480, 0.9);
-          const context = await engine.renderRegion(
-            docId,
-            run.p,
-            paddedRegion(run.r, 0.45, 0.65),
-            560,
-            0.92
-          );
-          console.info('[math] submitting inline', target.block, target.run);
-          const recognized = await recognizeEquation(image, context, run.source, doc.ocrText);
-          if (!recognized) {
-            console.info('[math] rejected inline', target.block, target.run);
+          console.info('[math] rendering', label, 'page', crop.page);
+          const image = await engine.renderRegion(docId, crop.page, crop.region, crop.px, crop.quality);
+          const context = await engine.renderRegion(docId, crop.page, crop.context, crop.contextPx, 0.92);
+          console.info('[math] submitting', label);
+          const recognized = await recognizeEquation(image, context, crop.text, doc.ocrText);
+          if (!recognized?.verified) {
+            recordRecognition(docId, target.anchor, {
+              result: recognized ?? undefined,
+              state: 'rejected',
+              service,
+            });
+            console.info('[math] rejected', label);
             continue;
           }
-          saveRecognition(docId, target.block, recognized, target.run);
-          if (!recognized.verified) {
-            console.info('[math] retained unverified inline', target.block, target.run);
-            continue;
-          }
-          run.latex = recognized.latex;
-          run.latexConfidence = recognized.confidence;
+          const into = run?.t === 'math' ? run : block;
+          into.latex = recognized.latex;
+          into.latexConfidence = recognized.confidence;
+          recordRecognition(docId, target.anchor, { result: recognized, state: 'verified', service });
           figureBus.emit(docId, target.block);
-          console.info('[math] accepted inline', target.block, target.run);
+          console.info('[math] accepted', label);
         } catch (e) {
-          console.warn('[math] inline', target.block, String((e as any)?.message ?? e));
+          const message = String((e as any)?.message ?? e);
+          recordRecognition(docId, target.anchor, { state: 'retryable', error: message });
+          console.warn('[math]', label, message);
         }
       }
 
@@ -512,7 +548,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       const docId = queue.current.shift()!;
       if (inflight.has(docId)) continue;
       const task = processDocument(docId)
-        .catch((e) => console.warn('[process] document', docId, String((e as any)?.message ?? e)))
+        .catch(async (e) => {
+          console.warn('[process] document', docId, String((e as any)?.message ?? e));
+          await setDocStatus(docId, 'failed', encodeFailure('layout', e));
+          setJob(docId, null);
+          refresh();
+        })
         .finally(() => inflight.delete(docId));
       inflight.set(docId, task);
     }
@@ -538,7 +579,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     if (readTexSource(docId)) return false;
     const doc = readLayout(docId);
     if (!doc) return false;
-    return pendingRecognition(doc).length > 0;
+    return pendingRecognition(docId, doc, mathOcrService()).length > 0;
   }, []);
 
   const ensureProcessed = useCallback(
@@ -574,6 +615,15 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [drain, inflight, mathOutstanding]
+  );
+
+  const retryEquations = useCallback(
+    (docId: string) => {
+      resetMathOcrReachability();
+      queue.current = [docId, ...queue.current.filter((id) => id !== docId)];
+      void drain();
+    },
+    [drain]
   );
 
   const ingest = useCallback(
@@ -657,12 +707,13 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       // The importer validates both the .tex suffix and its contents after the
       // user chooses it.
       type: '*/*',
-      multiple: false,
+      multiple: true,
       copyToCacheDirectory: true,
     });
     if (result.canceled || !result.assets?.[0]) return null;
-    const asset = result.assets[0];
-    const outcome = await ingestTexFile(asset.uri, asset.name || 'document.tex');
+    const outcome = await ingestTexFiles(
+      result.assets.map((asset) => ({ uri: asset.uri, name: asset.name || 'document.tex' }))
+    );
     if (!outcome.alreadyHad) enqueue(outcome.id);
     refresh();
     setLastImport(outcome);
@@ -714,7 +765,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         // Always overwrite the old decision. If the stronger pass cannot
         // verify the old formula, keeping it on screen would preserve the very
         // answer the reader reported as wrong.
-        saveRecognition(docId, blockIndex, recognized);
+        const anchor = blockAnchor(block);
+        if (anchor) {
+          recordRecognition(docId, anchor, {
+            result: recognized,
+            state: recognized.verified ? 'verified' : 'rejected',
+            service: mathOcrService(),
+          });
+        }
         if (recognized.verified) {
           block.latex = recognized.latex;
           block.latexConfidence = recognized.confidence;
@@ -737,6 +795,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     (async () => {
       const docs = await listDocuments();
+      if (cancelled) return;
+      // Whether an earlier rejection still stands depends on the service's
+      // current policy, so ask it once before deciding what is outstanding.
+      if (mathOcrConfigured()) await mathOcrReachable();
       if (cancelled) return;
       // Half-extracted documents, and documents whose notation was only
       // partly typeset before the app was closed. Conversion is a one-time
@@ -782,13 +844,14 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       ingest,
       ingestArxiv,
       ensureProcessed,
+      retryEquations,
       reevaluateEquation,
       jobs,
       layouts,
       lastImport,
       clearLastImport: () => setLastImport(null),
     }),
-    [ensureProcessed, importTexViaPicker, importViaPicker, ingest, jobs, lastImport, layouts, reevaluateEquation, refresh, version]
+    [ensureProcessed, importTexViaPicker, importViaPicker, ingest, jobs, lastImport, layouts, reevaluateEquation, refresh, retryEquations, version]
   );
 
   return <LibraryContext.Provider value={api}>{children}</LibraryContext.Provider>;

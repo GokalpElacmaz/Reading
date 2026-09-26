@@ -20,48 +20,15 @@
  * without it the run still says how many equations were found and how they
  * were framed.
  *
- * Drawing needs a canvas, which is why @napi-rs/canvas is a devDependency. The
- * `canvas` package pdf.js reaches for in node has a prebuilt binary that
- * paints nothing on this machine — every crop came out solid black, which is
- * an easy thing to mistake for a broken extractor.
+ * What "reaches reader" counts is a reading that passed the service's own
+ * gates, not one known to be right. For that, see `verify-truth`, which scores
+ * papers that come with their source against the author's LaTeX.
  */
 const fs = require('fs');
 const path = require('path');
-const vm = require('vm');
-const crypto = require('crypto');
 
-const ROOT = path.join(__dirname, '..');
-const pdfjsLib = require(path.join(ROOT, 'node_modules/pdfjs-dist/legacy/build/pdf.js'));
-pdfjsLib.GlobalWorkerOptions.workerSrc = path.join(ROOT, 'node_modules/pdfjs-dist/legacy/build/pdf.worker.js');
-const katex = require(path.join(ROOT, 'node_modules/katex'));
+const engine = require('./lib/engine');
 const { renderReport } = require('./math-report');
-const { createCanvas } = require(path.join(ROOT, 'node_modules/@napi-rs/canvas'));
-
-/**
- * pdf.js keeps scratch canvases of its own for masks and transparency groups,
- * and in node it reaches for the `canvas` package to make them. That package's
- * prebuilt binary paints nothing on this machine, so it is replaced here with
- * the same backend the crops are drawn on.
- */
-const canvasFactory = {
-  create(width, height) {
-    const canvas = createCanvas(Math.max(1, width), Math.max(1, height));
-    return { canvas, context: canvas.getContext('2d') };
-  },
-  reset(target, width, height) {
-    target.canvas.width = Math.max(1, width);
-    target.canvas.height = Math.max(1, height);
-  },
-  destroy(target) {
-    target.canvas = null;
-    target.context = null;
-  },
-};
-
-vm.runInThisContext(fs.readFileSync(path.join(ROOT, 'assets/pdfjs/engine.txt'), 'utf8'), {
-  filename: 'engine.txt',
-});
-const Layout = globalThis.ReadingLayout;
 
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -76,9 +43,6 @@ const CROPS = flag('--crops', null);
 // did not: it asks the service for its working as well as its answer, and lays
 // the two out against the picture that was recognised.
 const REPORT = flag('--report', null);
-// Recognition costs seconds per formula, and the interesting work — framing,
-// repair, deciding what to trust — is all downstream of it. Cache by image so
-// a second run over the same paper exercises that half in milliseconds.
 const CACHE = flag('--cache', null);
 const FULL = has('--full');
 const ENDPOINT = flag('--endpoint', process.env.MATH_OCR_URL || 'http://127.0.0.1:8000/v1/equation');
@@ -88,102 +52,14 @@ const files = args.filter(
   (a, i) => !a.startsWith('--') && !(i > 0 && VALUED.includes(args[i - 1]))
 );
 
-/** The same padding the app asks for round a display equation. */
-function paddedRegion(r, xFactor, yFactor, minY = 0) {
-  const dx = r.w * xFactor;
-  const dy = Math.max(r.h * yFactor, minY);
-  const x = Math.max(0, r.x - dx);
-  const y = Math.max(0, r.y - dy);
-  return { x, y, w: Math.min(1 - x, r.w + dx * 2), h: Math.min(1 - y, r.h + dy * 2) };
-}
-
-function katexError(latex) {
-  try {
-    katex.renderToString(latex, { displayMode: true, throwOnError: true, strict: 'ignore', trust: false });
-    return null;
-  } catch (e) {
-    return String(e.message || e);
-  }
-}
-
-async function crop(pdf, region, page, targetPx, quality) {
-  const out = await Layout.renderRegion(pdf, {
-    page,
-    x: region.x,
-    y: region.y,
-    w: region.w,
-    h: region.h,
-    targetPx,
-    quality,
-    trim: 1,
-    createCanvas: (w, h) => createCanvas(w, h),
-  });
-  return { base64: out.url.slice(out.url.indexOf(',') + 1), w: out.w, h: out.h };
-}
-
-async function recognize(image, context, pageText, pageTextIsOcr) {
-  const key = CACHE
-    ? path.join(
-        CACHE,
-        crypto
-          .createHash('sha256')
-          // A traced reply carries the working and an untraced one does not,
-          // so they are not interchangeable entries.
-          .update(image + '|' + (context || '') + '|' + (pageText || '') + (REPORT ? '|trace' : ''))
-          .digest('hex')
-          .slice(0, 32) + '.json'
-      )
-    : null;
-  if (key && fs.existsSync(key)) return JSON.parse(fs.readFileSync(key, 'utf8'));
-  const response = await fetch(ENDPOINT, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      image: `data:image/jpeg;base64,${image}`,
-      contextImage: context ? `data:image/jpeg;base64,${context}` : undefined,
-      mimeType: 'image/jpeg',
-      pageText: pageText || undefined,
-      pageTextIsOcr: pageTextIsOcr || undefined,
-      trace: REPORT ? true : undefined,
-    }),
-  });
-  if (!response.ok) throw new Error(`${response.status}`);
-  const value = await response.json();
-  if (key) {
-    fs.mkdirSync(CACHE, { recursive: true });
-    fs.writeFileSync(key, JSON.stringify(value));
-  }
-  return value;
-}
-
-async function reachable() {
-  try {
-    const res = await fetch(ENDPOINT.replace(/\/v1\/equation$/, '/health'), {
-      signal: AbortSignal.timeout(3000),
-    });
-    return res.ok ? res.json() : null;
-  } catch {
-    return null;
-  }
-}
-
 function shorten(s, n) {
   const one = String(s ?? '').replace(/\s+/g, ' ').trim();
   return one.length > n ? one.slice(0, n - 1) + '…' : one;
 }
 
 async function run(file, health) {
-  const data = new Uint8Array(fs.readFileSync(file));
-  const pdf = await pdfjsLib.getDocument({
-    data,
-    useSystemFonts: true,
-    isEvalSupported: false,
-    verbosity: 0,
-    canvasFactory,
-  }).promise;
-  const meta = await Layout.readMeta(pdf);
-  const pages = await Layout.collectPages(pdfjsLib, pdf);
-  const doc = Layout.buildDoc(pages, meta);
+  const pdf = await engine.openPdf(file);
+  const doc = await engine.extract(pdf);
 
   const equations = [];
   doc.blocks.forEach((block, index) => {
@@ -227,8 +103,7 @@ async function run(file, health) {
   const traced = [];
 
   for (const { index, block } of sample) {
-    const tight = await crop(pdf, block.r, block.p, 800, 0.82);
-    const context = await crop(pdf, paddedRegion(block.r, 0.01, 1.25, 0.025), block.p, 960, 0.92);
+    const { tight, context } = await engine.displayCrops(pdf, block);
     if (CROPS) {
       const stem = path.join(CROPS, `${path.basename(file, '.pdf').replace(/\W+/g, '-')}-b${index}`);
       fs.writeFileSync(`${stem}.jpg`, Buffer.from(tight.base64, 'base64'));
@@ -250,7 +125,13 @@ async function run(file, health) {
 
     if (DO_OCR && health) {
       try {
-        const result = await recognize(tight.base64, context.base64, block.raw, doc.ocrText);
+        const { result } = await engine.recognize(
+          { endpoint: ENDPOINT, cache: CACHE, trace: !!REPORT },
+          tight.base64,
+          context.base64,
+          block.raw,
+          doc.ocrText
+        );
         sent++;
         row.latex = result.latex || '';
         row.draft = result.draft || '';
@@ -258,7 +139,7 @@ async function run(file, health) {
         row.confidence = result.confidence ?? 0;
         row.agreement = result.agreement ?? 0;
         row.visual = result.visual ?? null;
-        row.error = row.latex ? katexError(row.latex) : 'empty';
+        row.error = row.latex ? engine.katexError(row.latex) : 'empty';
         row.valid = !row.error;
         if (row.verified) accepted++;
         if (row.valid) valid++;
@@ -342,7 +223,7 @@ async function run(file, health) {
     );
     process.exit(1);
   }
-  const health = DO_OCR ? await reachable() : null;
+  const health = DO_OCR ? await engine.health(ENDPOINT) : null;
   if (DO_OCR) {
     if (!health) {
       console.log(`\n! no recognition service at ${ENDPOINT} — reporting detection only.`);
