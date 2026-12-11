@@ -72,6 +72,9 @@ export type InlineRun =
       t: 'math';
       source: string;
       latex?: string;
+      /** Validated KaTeX form for simple symbols (\Lambda, D, g) used when the
+       *  host paragraph is already rendered in KaTeX for uniform typography. */
+      tex?: string;
       latexConfidence?: number;
       /** Page and region of the run in the PDF. Absent when the run came from
        *  the author's LaTeX, where there is nothing to look at. */
@@ -94,7 +97,7 @@ export const FIGURE_RENDER_PX = 1100;
  * injected from this constant at install time (`engineAssets.ts`), so the three
  * can no longer disagree.
  */
-export const LAYOUT_VERSION = 19;
+export const LAYOUT_VERSION = 20;
 
 export type ExtractedDoc = {
   /** Author macros from arXiv source, for typesetting matched equations. */

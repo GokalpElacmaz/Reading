@@ -243,14 +243,15 @@ async function auditPdf(file) {
 
       if (b.runs && katex) {
         for (const run of b.runs) {
-          if (run.t === 'math' && run.latex) {
+          const texStr = run.t === 'math' ? (run.latex || run.tex) : null;
+          if (texStr) {
             richInlineRuns++;
             try {
-              katex.renderToString(run.latex, { displayMode: false, throwOnError: true, strict: 'ignore' });
+              katex.renderToString(texStr, { displayMode: false, throwOnError: true, strict: 'ignore' });
             } catch (err) {
               katexErrors++;
               if (sampleIssues.length < 12) {
-                sampleIssues.push(`katexErr p${b.p}: ${run.latex.slice(0, 50)} (${String(err.message).slice(0, 40)})`);
+                sampleIssues.push(`katexErr p${b.p}: ${texStr.slice(0, 50)} (${String(err.message).slice(0, 40)})`);
               }
             }
           }

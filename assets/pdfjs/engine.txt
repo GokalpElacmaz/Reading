@@ -230,6 +230,9 @@
   function joinKatex(a, b) {
     if (!a) return b || '';
     if (!b) return a;
+    // Never leave a space before a subscript/superscript operator:
+    // "\kappa " + "_{A}" must become "\kappa_{A}", never "\kappa _{A}".
+    if (/^[_^]/.test(b)) return a.replace(/\s+$/, '') + b;
     if (/\\[A-Za-z]+$/.test(a) && /^[A-Za-z]/.test(b)) return a + ' ' + b;
     return a + b;
   }
@@ -247,8 +250,12 @@
         i++;
         continue;
       }
-      // Stray combining mark with no base: drop instead of crashing KaTeX.
-      if (/[\u0300-\u036f]/.test(ch)) continue;
+      // Stray control or combining mark with no base: drop instead of crashing KaTeX.
+      if (/[\x00-\x1f\x7f\u0300-\u036f]/.test(ch)) continue;
+      if (ch === '\\') {
+        out = joinKatex(out, '\\setminus ');
+        continue;
+      }
       if (KATEX_GREEK_AND_OPS[ch]) {
         out = joinKatex(out, KATEX_GREEK_AND_OPS[ch]);
         continue;
@@ -719,7 +726,7 @@
         var plainText = (addSpace ? ' ' : '') + piece;
         var texPiece = it2.fracTex || scriptTex || toKatexInline(piece);
         var runText = (addSpace ? ' ' : '') + texPiece;
-        var hasRichTex = !!(it2.fracTex || (scriptTex && piece === it2.s));
+        var hasRichTex = !!(it2.fracTex || scriptTex);
         text += piece;
         var lastRun = lineRuns[lineRuns.length - 1];
         // When a script attaches directly to a plain single-letter base variable
@@ -735,8 +742,8 @@
             lineRuns.push({
               math: true,
               s: pulled + piece,
-              tex: toKatexInline(pulled) + scriptTex,
-              rich: piece === it2.s,
+              tex: joinKatex(toKatexInline(pulled), scriptTex),
+              rich: true,
               x0: Math.max(lastRun.x0, it2.x - lineSize * 0.7),
               x1: it2.x + it2.w,
               top: Math.min(lastRun.top, it2.y - it2.size * 0.86),
@@ -780,6 +787,57 @@
 
       text = cleanText(text);
       if (!text) continue;
+
+      // Coalesce short numeric / delimiter bridges set in roman text font
+      // (e.g. "(", ")", "2", "4", "/") strictly between adjacent math runs so
+      // expressions like "1/(2R_A)", "4πR_A W_A", "H = p²/2m + V(x)", and
+      // "a(t)" stay ONE cohesive inline math run instead of fragmented shards.
+      if (lineRuns.length >= 3) {
+        var coalesced = [];
+        for (var ci0 = 0; ci0 < lineRuns.length; ci0++) {
+          var crun = lineRuns[ci0];
+          var prevR = coalesced.length ? coalesced[coalesced.length - 1] : null;
+          var nextR = ci0 + 1 < lineRuns.length ? lineRuns[ci0 + 1] : null;
+          if (
+            prevR && prevR.math &&
+            !crun.math &&
+            nextR && nextR.math &&
+            crun.s.length <= 8 &&
+            /^[\s0-9()\[\]{}.,:;+\-−/]+$/.test(crun.s) &&
+            !/[,;:]\s+$/.test(crun.s) &&
+            crun.x0 - prevR.x1 < lineSize * 1.4 &&
+            nextR.x0 - crun.x1 < lineSize * 1.4
+          ) {
+            prevR.s += crun.s + nextR.s;
+            prevR.tex = joinKatex(joinKatex(prevR.tex, toKatexInline(crun.s)), nextR.tex);
+            prevR.rich = !!(prevR.rich || nextR.rich);
+            prevR.x1 = Math.max(prevR.x1, nextR.x1);
+            prevR.top = Math.min(prevR.top, crun.top, nextR.top);
+            prevR.bottom = Math.max(prevR.bottom, crun.bottom, nextR.bottom);
+            ci0++; // consumed nextR too
+            continue;
+          }
+          coalesced.push(crun);
+        }
+        lineRuns = coalesced;
+      }
+      // Pull a tightly-attached leading digit (e.g. "4" in "4πR_A" or "2" in "2R_A")
+      // into the math run directly after it.
+      for (var ci1 = 0; ci1 + 1 < lineRuns.length; ci1++) {
+        var tr = lineRuns[ci1], mr = lineRuns[ci1 + 1];
+        if (!tr.math && mr.math && !/^\s/.test(mr.s) && mr.x0 - tr.x1 < lineSize * 0.45) {
+          var digTail = /(?:^|([\s(\[=+,]))(\d+(?:\.\d+)?)$/.exec(tr.s);
+          if (digTail) {
+            var numStr = digTail[2];
+            var keepLen = tr.s.length - numStr.length;
+            tr.s = tr.s.slice(0, keepLen);
+            tr.tex = tr.s;
+            mr.s = numStr + mr.s;
+            mr.tex = joinKatex(numStr, mr.tex);
+            mr.x0 = Math.min(mr.x0, tr.x1 - numStr.length * lineSize * 0.5);
+          }
+        }
+      }
 
       // A combining mark can end one run while its base starts the next
       // ("k ̸" then "= 0 case remains…"), which leaves the slash stranded and
@@ -833,7 +891,7 @@
         // cleanup would drop the run to nothing.
         var rawTex = lineRuns[cr].tex;
         var coreTex = cleanText(rawTex);
-        lineRuns[cr].tex = coreTex || rawTex;
+        lineRuns[cr].tex = coreTex;
       }
 
       var x0 = Infinity, x1 = -Infinity, top = Infinity, bottom = -Infinity;
@@ -2080,31 +2138,27 @@
           // or inline stacked fractions \frac{1}{2}), while keeping simple
           // native Unicode runs fast in native <Text>.
           var rawTex = mergeConsecutiveScripts((run.tex || run.s).trim());
-          // Final safety pass: ensure no \command collides with a following letter
-          // and no bare Unicode combining marks reach KaTeX.
-          rawTex = rawTex.replace(/[\u0300-\u036f]/g, '');
+          // Final safety pass: strip stray Unicode combining marks and
+          // eliminate any space directly before a script operator (e.g. \kappa _{A} -> \kappa_{A}).
+          rawTex = rawTex
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/([A-Za-z0-9)\]}])\s+([_^]\{)/g, '$1$2');
           var hasStructure = (run.rich && /[_^]\{[^{}]+\}/.test(rawTex)) || /\\frac\{[^{}]+\}\{[^{}]+\}/.test(rawTex);
-          // Reject malformed double-script patterns like \frac{...}{...}_{...}_{...} or }{_{
           var badScript = /(?:^|[\s=,(+\-−])[_^]\{|[_^]\s*$|\\$|[_^]\{[^{}]*\}\s*[_^]\{[^{}]*\}\s*[_^]|\{[\s]*\}/.test(rawTex);
-          // Require balanced parentheses/brackets inside KaTeX runs to avoid stray ')' parse issues.
-          var balParens = (function (s) {
-            var p = 0, b = 0;
-            for (var ci = 0; ci < s.length; ci++) {
-              var ch = s.charAt(ci);
-              if (ch === '(') p++; else if (ch === ')') { p--; if (p < 0) return false; }
-              else if (ch === '[') b++; else if (ch === ']') { b--; if (b < 0) return false; }
-            }
-            return p === 0 && b === 0;
-          })(rawTex);
-          if (
-            hasStructure &&
+          var safeKatex =
             !badScript &&
-            balParens &&
-            rawTex.length <= 140 &&
+            rawTex.length > 0 &&
+            rawTex.length <= 160 &&
             hasBalancedBraces(rawTex) &&
-            !RESIDUAL_SCRIPT.test(rawTex)
-          ) {
+            !RESIDUAL_SCRIPT.test(rawTex) &&
+            !/\\(?:left|right)\b/.test(rawTex);
+          if (safeKatex && hasStructure) {
             mathRun.latex = rawTex;
+          } else if (safeKatex && rawTex.length <= 80 && proseWords(source) === 0) {
+            // Keep simple inline symbols (\Lambda, D, g, a(t), k > 0) available as
+            // validated KaTeX so whenever the host paragraph renders in KaTeX,
+            // every symbol in that paragraph uses one unified math typeface.
+            mathRun.tex = rawTex;
           }
           block.runs.push(mathRun);
         }
@@ -2160,6 +2214,54 @@
       if (L.inline) continue;
 
       var proseShaped = isProseLine(L, band) || URL_OR_DOI_RE.test(L.text);
+
+      // Wrapped-prose-with-inline-math guard: a line inside a paragraph that
+      // happens to have more math symbols than words ("eter q(K) = ... is an
+      // infinite-", "For |A| = w define", "D(σ) = ... gives", "has |λ| ≤ μ, ...")
+      // sits flush at the left margin at tight prose line spacing with no
+      // display-math vertical skip and no equation number. Keep it inline!
+      if (!proseShaped && L.math) {
+        var lineHasEqNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(L.text);
+        var flushL = (L.x0 - band.left) < Math.max(6, bodySize * 0.72);
+        var paraFirstIndent = (L.x0 - band.left) <= Math.max(20, bodySize * 2.0);
+        if (!lineHasEqNum && paraFirstIndent) {
+          var prevL = null, nextL = null;
+          for (var pIdx = i - 1; pIdx >= 0; pIdx--) {
+            var pe0 = ordered[pIdx];
+            if (!pe0.line || pe0.page !== e.page || pe0.band !== e.band) break;
+            if (!pe0.line.inline) { prevL = pe0.line; break; }
+          }
+          for (var nIdx = i + 1; nIdx < ordered.length; nIdx++) {
+            var ne0 = ordered[nIdx];
+            if (!ne0.line || ne0.page !== e.page || ne0.band !== e.band) break;
+            if (!ne0.line.inline) { nextL = ne0.line; break; }
+          }
+          var gAbove = prevL ? (L.top - prevL.bottom) : Infinity;
+          var gBelow = nextL ? (nextL.top - L.bottom) : Infinity;
+          var tightAbove = !!(prevL && !prevL.math && gAbove <= normalGap * 1.42);
+          var tightBelow = !!(nextL && !nextL.math && gBelow <= normalGap * 1.42);
+          var prevHyphen = !!(prevL && /[A-Za-zÀ-ɏ][-‐‑\u00ad]\s*$/.test(prevL.text));
+          var endsHyphen = /[A-Za-zÀ-ɏ]{2,}[-‐‑\u00ad]\s*$/.test(L.text);
+          var pwLine = proseWords(L.text);
+          var hasSomeProse = pwLine >= 1 || (L.text.match(SHORT_PROSE_WORDS) || []).length >= 2;
+          var startsLowerW = /^\s*[a-z]{2,}\b/.test(L.text);
+          var endsOpenProse = /\b(?:the|a|an|of|in|on|to|for|with|by|as|is|are|was|were|be|that|which|where|when|while|and|or|so|gives|give|define|defines|radius|if|then|than|into|from)\s*$/i.test(L.text);
+          var reachesR = (band.right - L.x1) < Math.max(14, bodySize * 1.6);
+          if (
+            endsHyphen ||
+            (flushL && (
+              prevHyphen ||
+              ((tightAbove || tightBelow) && hasSomeProse) ||
+              (tightAbove && tightBelow && reachesR) ||
+              (endsOpenProse && (tightAbove || tightBelow)) ||
+              (startsLowerW && tightAbove)
+            )) ||
+            (!flushL && tightBelow && reachesR && (pwLine >= 2 || endsOpenProse))
+          ) {
+            proseShaped = true;
+          }
+        }
+      }
 
       var isDisplay = L.math
         ? L.text.length < 420 && !proseShaped
@@ -2248,24 +2350,90 @@
             }
           }
 
+          // Spatial 2-pass sweep over ALL lines in this column band: absorb any
+          // nearby wordless math fragments (denominators, numerators, limits,
+          // exponents, side-by-side equation parts) that ordered-index walking
+          // missed due to side-by-side x-gaps or baseline interleaving — never
+          // crossing a prose line.
+          var isTrueNonEqLine = function (cand) {
+            if (!cand) return false;
+            if (isProseLine(cand, band)) return true;
+            if (headingLevel(cand, bodySize, outlineTitles)) return true;
+            var cpw = proseWords(cand.text);
+            if (cpw >= 2) return true;
+            if (cpw >= 1 && (cand.x0 - band.left) < Math.max(6, bodySize * 0.85)) return true;
+            return false;
+          };
+          // Find the nearest genuine prose/heading ceiling & floor first so the
+          // spatial sweep never crosses out of this equation's whitespace slot.
+          var proseCeiling = -Infinity, proseFloor = Infinity;
+          for (var pc0 = 0; pc0 < pgm.lines.length; pc0++) {
+            var pcl = pgm.lines[pc0];
+            if (pcl.inline || eqLines.indexOf(pcl) >= 0) continue;
+            if (pcl.x1 <= band.left - 4 || pcl.x0 >= band.right + 4) continue;
+            if (!isTrueNonEqLine(pcl)) continue;
+            if (pcl.bottom <= top + 2 && pcl.y < top) {
+              if (pcl.bottom > proseCeiling) proseCeiling = pcl.bottom;
+            } else if (pcl.top >= bottom - 2 && pcl.y > bottom) {
+              if (pcl.top < proseFloor) proseFloor = pcl.top;
+            }
+          }
+          var eqMaxDist = Math.max(size, bodySize || size) * 1.5;
+          for (var spPass = 0; spPass < 2; spPass++) {
+            var spAdded = false;
+            for (var sp = 0; sp < pgm.lines.length; sp++) {
+              var spl = pgm.lines[sp];
+              if (spl.inline || spl._eqDone || eqLines.indexOf(spl) >= 0) continue;
+              if (spl.x1 <= band.left - 6 || spl.x0 >= band.right + 14) continue;
+              if (isTrueNonEqLine(spl)) continue;
+              if (spl.top < proseCeiling - 1 || spl.bottom > proseFloor + 1) continue;
+              var vDist = Math.max(0, Math.max(top, spl.top) - Math.min(bottom, spl.bottom));
+              if (vDist > eqMaxDist) continue;
+              // Never merge two separate numbered equations unless they overlap vertically.
+              var curHasNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(rawParts.join(' '));
+              var spHasNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(spl.text);
+              if (curHasNum && spHasNum && vDist > 2) continue;
+              top = Math.min(top, spl.top);
+              bottom = Math.max(bottom, spl.bottom);
+              left = Math.min(left, spl.x0);
+              right = Math.max(right, spl.x1);
+              size = Math.max(size, spl.size);
+              eqLines.push(spl);
+              rawParts.push(spl.text);
+              spl.inline = true;
+              spAdded = true;
+            }
+            if (!spAdded) break;
+          }
+
           var seedLeft = left, seedTop = top, seedRight = right, seedBot = bottom;
           var verticalLines = rawParts.length;
-          var padY = Math.max(size, bodySize || size) * (verticalLines > 1 ? 2.2 : 1.7);
-          var padX = Math.max(size, bodySize || size) * 3.0;
+          var padY = Math.max(size, bodySize || size) * (verticalLines > 1 ? 2.4 : 1.9);
+          // Generous horizontal pad inside the column so tall CMEX parentheses
+          // "( )", brackets "[ ]", radicals, and right-margin equation numbers
+          // are always inside coreBox.
+          var padX = Math.max(size, bodySize || size) * 4.2;
           var bandSlop = pgm.twoCol
             ? Math.max(size, bodySize || size) * 0.55
-            : Math.max(size, bodySize || size) * 1.2;
+            : Math.max(size, bodySize || size) * 1.4;
           var eqLeft = Math.max(band.left - bandSlop, left - padX);
           var eqRight = Math.min(band.right + bandSlop, right + padX);
 
-          // Scan ALL non-equation lines on this page overlapping horizontally
-          // (never breaking at band switches!) so padY can NEVER swallow 2–3
-          // prose lines above or below when a column/full-width band changes.
+          // Clamp above/below ONLY against genuine non-equation lines (prose,
+          // headings, captions) or clearly separate equations — NEVER against an
+          // unabsorbed denominator, numerator, or limit belonging to this equation!
           var above = -Infinity, below = Infinity;
           for (var pi0 = 0; pi0 < pgm.lines.length; pi0++) {
             var ol = pgm.lines[pi0];
             if (ol.inline || eqLines.indexOf(ol) >= 0) continue;
             if (ol.x1 <= eqLeft + 2 || ol.x0 >= eqRight - 2) continue;
+            var isClearNeighbour =
+              ol._eqDone ||
+              isTrueNonEqLine(ol) ||
+              /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(ol.text) ||
+              (ol.bottom < seedTop - bodySize * 1.1) ||
+              (ol.top > seedBot + bodySize * 1.1);
+            if (!isClearNeighbour) continue;
             if (ol.bottom <= seedTop + 3 && ol.y < seedTop) {
               if (ol.bottom > above) above = ol.bottom;
             } else if (ol.top >= seedBot - 3 && ol.y > seedBot) {
@@ -2290,31 +2458,31 @@
           var eqRect = rect(pgm, eqLeft, topY, eqRight, botY);
           var seedRect = rect(pgm, seedLeft, seedTop, seedRight, seedBot);
 
-          // Record exact bounding boxes of nearby non-equation lines so the
-          // connected-component contour masker erases any neighbouring prose
-          // glyphs or column bleed pixel-for-pixel while keeping 100% of the
-          // equation's own brackets, radicals, accents, and denominators.
+          // Record exact bounding boxes of GENUINE non-equation neighbouring
+          // lines (prose, headings, captions, opposite-column text, or clearly
+          // separate numbered equations) — NEVER unabsorbed denominators,
+          // numerators, exponents, or limits!
           var forbidRects = [];
-          var haloMarginX = Math.max(18, padX);
-          var haloMarginY = Math.max(24, padY * 1.4);
+          var haloMarginX = Math.max(24, padX);
+          var haloMarginY = Math.max(28, padY * 1.5);
           for (var fi0 = 0; fi0 < pgm.lines.length; fi0++) {
             var fl = pgm.lines[fi0];
             if (fl.inline || eqLines.indexOf(fl) >= 0) continue;
             if (fl.x1 < eqLeft - haloMarginX || fl.x0 > eqRight + haloMarginX) continue;
             if (fl.bottom < topY - haloMarginY || fl.top > botY + haloMarginY) continue;
-            // Only forbid lines that do not overlap the core equation vertically,
-            // OR sit cleanly outside the equation horizontally (other column!).
-            var vertMid = (fl.top + fl.bottom) * 0.5;
-            var outsideVert = vertMid < seedTop - 1.5 || vertMid > seedBot + 1.5;
             var otherCol = pgm.twoCol && (fl.x1 <= band.left - 3 || fl.x0 >= band.right + 3);
-            var outsideHoriz = fl.x1 <= seedLeft - 4 || fl.x0 >= seedRight + 4;
-            if (outsideVert || otherCol || (outsideHoriz && proseWords(fl.text) >= 1)) {
+            var isNonEq = isTrueNonEqLine(fl);
+            var separateEq =
+              /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(fl.text) &&
+              (fl.bottom < seedTop - bodySize * 1.2 || fl.top > seedBot + bodySize * 1.2);
+            if (otherCol || isNonEq || separateEq) {
               forbidRects.push(rect(pgm, fl.x0, fl.top, fl.x1, fl.bottom));
             }
           }
 
           var ink = cleanText(rawParts.join(' ')).replace(/\s/g, '').length;
           if (eqRect.w >= 0.10 && ink > 4) {
+            for (var eqm = 0; eqm < eqLines.length; eqm++) eqLines[eqm]._eqDone = true;
             for (var ab = 0; ab < absorbed.length; ab++) unwriteLine(absorbed[ab]);
             flush();
             lastMathEnd = k2;
@@ -3441,15 +3609,19 @@
     var sy1 = seedPx ? seedPx.y1 : coreY1;
 
     // 1. Mark components belonging to known neighbouring prose / column lines.
+    //    Protect tall vertical delimiters — "( ) [ ] { } |" — and any stroke
+    //    that spans meaningfully into the equation core.
     if (forbidPx && forbidPx.length) {
       for (var ci = 1; ci < comps.length; ci++) {
         var c = comps[ci];
         var seedVOverlap = Math.max(0, Math.min(c.y1, sy1) - Math.max(c.y0, sy0) + 1);
-        var mostlyInSeed = seedVOverlap >= c.h * 0.45 && c.cx >= sx0 - scale * 3 && c.cx <= sx1 + scale * 3;
-        if (mostlyInSeed) continue;
+        var coreVOverlap = Math.max(0, Math.min(c.y1, coreY1) - Math.max(c.y0, coreY0) + 1);
+        var mostlyInSeed = seedVOverlap >= c.h * 0.35 && c.cx >= coreX0 - scale * 2 && c.cx <= coreX1 + scale * 2;
+        var isTallDelimiter = c.h >= scale * 10 && c.w <= scale * 14 && coreVOverlap >= c.h * 0.28 && c.cx >= coreX0 - scale * 4 && c.cx <= coreX1 + scale * 4;
+        if (mostlyInSeed || isTallDelimiter) continue;
         for (var fi = 0; fi < forbidPx.length; fi++) {
           var F = forbidPx[fi];
-          if (c.cy >= F.y0 - 1.5 && c.cy <= F.y1 + 1.5 && c.cx >= F.x0 - 2 && c.cx <= F.x1 + 2) {
+          if (c.cy >= F.y0 - 1.0 && c.cy <= F.y1 + 1.0 && c.cx >= F.x0 - 1.5 && c.cx <= F.x1 + 1.5) {
             c.forbid = true;
             break;
           }
@@ -3457,10 +3629,11 @@
       }
     }
 
-    // 2. Seed contour with every non-forbidden ink stroke overlapping the
-    //    equation's tight glyph box.
-    var padSX = Math.max(4, Math.round(scale * 4.0));
-    var padSY = Math.max(3, Math.round(scale * 3.0));
+    // 2. Seed contour with EVERY non-forbidden ink stroke overlapping the safe
+    //    equation core box [coreX0..coreX1, coreY0..coreY1]. Seeding from the
+    //    full safe core (minus genuine forbidden prose lines) guarantees we
+    //    NEVER drop denominators, second halves after \qquad, ends of long
+    //    exponents, parentheses, or top/bottom bars of "=".
     var selCount = 0;
     var selX0 = w, selY0 = h, selX1 = -1, selY1 = -1;
 
@@ -3475,15 +3648,22 @@
       return true;
     }
 
+    var borderSliverH = Math.max(5, Math.round(scale * 2.5));
     for (var si = 1; si < comps.length; si++) {
       var sc = comps[si];
       if (sc.forbid) continue;
-      // Ignore tiny clipped edge slivers from outside prose rows touching canvas border.
-      if (sc.y0 <= 1 && sc.y1 < sy0 - 2) continue;
-      if (sc.y1 >= h - 2 && sc.y0 > sy1 + 2) continue;
+      // Ignore tiny clipped slivers from outside prose rows touching canvas border.
+      if (sc.y0 <= 1 && sc.y1 < sy0 - 2 && sc.h <= borderSliverH) continue;
+      if (sc.y1 >= h - 2 && sc.y0 > sy1 + 2 && sc.h <= borderSliverH) continue;
+      // Do not seed from ink sitting strictly outside coreBox vertically/horizontally
+      // if it touches the outer halo border (that's an adjacent prose/column line).
+      if (sc.y0 <= 1 && sc.y1 < coreY0 + 2) continue;
+      if (sc.y1 >= h - 2 && sc.y0 > coreY1 - 2) continue;
+      if (sc.x0 <= 1 && sc.x1 < coreX0 - 2) continue;
+      if (sc.x1 >= w - 2 && sc.x0 > coreX1 + 2) continue;
       if (
-        sc.x1 >= sx0 - padSX && sc.x0 <= sx1 + padSX &&
-        sc.y1 >= sy0 - padSY && sc.y0 <= sy1 + padSY
+        sc.x1 >= coreX0 - 2 && sc.x0 <= coreX1 + 2 &&
+        sc.y1 >= coreY0 - 2 && sc.y0 <= coreY1 + 2
       ) {
         selectComp(sc);
       }
@@ -3493,18 +3673,17 @@
       return refineEquationBox(ctx, w, h, coreX0, coreY0, coreX1, coreY1, scale);
     }
 
-    // 3. Grow the contour across intra-equation bridges:
-    //    - fraction bars / radical vinculums / underbraces -> numerators, denominators, labels
-    //    - tall delimiters / integrals / sums -> limits & full bracket height
-    //    - accents, dots, primes, scripts -> directly above/below selected glyphs
-    //    - adjacent horizontal symbols & right-aligned equation numbers "(2.31)"
-    var hBridgeMax = Math.max(12, Math.round(scale * 15));
-    var vBarReach = Math.max(10, Math.round(scale * 13.5));
-    var vOpReach = Math.max(8, Math.round(scale * 10.5));
-    var vAccentReach = Math.max(5, Math.round(scale * 6.5));
-    var xTouchTol = Math.max(3, Math.round(scale * 2.8));
+    // 3. Grow the contour to full convergence (not capped at 4 hops!) into the
+    //    outer halo to rescue tall brackets/parentheses, radicals, limits,
+    //    deep denominators, long exponents, and twin bars of "=".
+    var hBridgeMax = Math.max(16, Math.round(scale * 28));
+    var vBarReach = Math.max(14, Math.round(scale * 22));
+    var vOpReach = Math.max(12, Math.round(scale * 18));
+    var vAccentReach = Math.max(6, Math.round(scale * 8.0));
+    var twinBarReach = Math.max(5, Math.round(scale * 7.5));
+    var xTouchTol = Math.max(4, Math.round(scale * 3.5));
 
-    for (var pass = 0; pass < 4; pass++) {
+    for (var pass = 0; pass < 50; pass++) {
       var added = 0;
       var curSel = [];
       for (var cs = 1; cs < comps.length; cs++) if (comps[cs].selected) curSel.push(comps[cs]);
@@ -3513,38 +3692,50 @@
         var uc = comps[ui];
         if (uc.selected || uc.forbid) continue;
         // Never pick up clipped prose fragments sitting flush against halo border
-        // unless they are tall structures overlapping the equation.
-        if (uc.y0 <= 1 && uc.y1 < sy0 - Math.max(4, scale * 4)) continue;
-        if (uc.y1 >= h - 2 && uc.y0 > sy1 + Math.max(4, scale * 4)) continue;
-        if (uc.x1 >= w - 2 && uc.x0 > sx1 + Math.max(4, scale * 4)) continue;
-        if (uc.x0 <= 1 && uc.x1 < sx0 - Math.max(4, scale * 4)) continue;
+        // unless they are tall delimiters/structures overlapping coreBox.
+        if (uc.y0 <= 1 && uc.y1 < coreY0) continue;
+        if (uc.y1 >= h - 2 && uc.y0 > coreY1) continue;
+        if (uc.x1 >= w - 2 && uc.x0 > coreX1 + Math.max(4, scale * 4)) continue;
+        if (uc.x0 <= 1 && uc.x1 < coreX0 - Math.max(4, scale * 4)) continue;
 
         var take = false;
         // (a) Right-aligned equation number at the equation's vertical band,
-        //     strictly inside this column's core box (never across into the
-        //     neighbouring column's halo!).
+        //     strictly inside this column's core box.
         if (
           uc.x0 > selX1 &&
           uc.x1 <= coreX1 + Math.max(3, scale * 2.5) &&
-          uc.cy >= Math.min(sy0, selY0) - scale * 2.5 &&
-          uc.cy <= Math.max(sy1, selY1) + scale * 2.5 &&
+          uc.cy >= Math.min(sy0, selY0) - scale * 3 &&
+          uc.cy <= Math.max(sy1, selY1) + scale * 3 &&
           uc.h <= Math.max(18, scale * 16) &&
           uc.w <= Math.max(40, scale * 38)
         ) {
           take = true;
         }
 
-        // (b) Component-to-component bridges (vertical or horizontal).
+        // (b) Component-to-component bridges (vertical, horizontal, twin-bar).
         if (!take) {
           for (var j = 0; j < curSel.length; j++) {
             var s = curSel[j];
             var dx = Math.max(0, Math.max(uc.x0, s.x0) - Math.min(uc.x1, s.x1));
             var dy = Math.max(0, Math.max(uc.y0, s.y0) - Math.min(uc.y1, s.y1));
 
-            // Horizontal continuation at overlapping height (symbols, parens, punctuation).
-            if (dx <= hBridgeMax) {
+            // Twin-bar pairing for "=", "≡", "≠", "≤", "≥", "≈", "≃", "÷", ":"
+            // so a top or bottom bar can NEVER be lost.
+            if (
+              dx <= Math.max(2, scale * 2.5) &&
+              dy <= twinBarReach &&
+              s.h <= scale * 4.5 && uc.h <= scale * 4.5 &&
+              s.w <= scale * 18 && uc.w <= scale * 18
+            ) {
+              take = true;
+              break;
+            }
+
+            // Horizontal continuation at overlapping height (symbols, long exponents,
+            // tall parentheses/brackets, punctuation) inside column bounds.
+            if (dx <= hBridgeMax && uc.x0 >= coreX0 - scale * 10 && uc.x1 <= coreX1 + scale * 10) {
               var vOv = Math.min(uc.y1, s.y1) - Math.max(uc.y0, s.y0) + 1;
-              if (vOv >= Math.min(uc.h, s.h) * 0.25 || (uc.cy >= sy0 - scale * 2 && uc.cy <= sy1 + scale * 2)) {
+              if (vOv >= Math.min(uc.h, s.h) * 0.22 || (uc.cy >= coreY0 - scale * 2 && uc.cy <= coreY1 + scale * 2)) {
                 take = true;
                 break;
               }
@@ -3552,9 +3743,9 @@
 
             // Vertical attachment (fractions, radicals, limits, accents, scripts).
             if (dx <= xTouchTol) {
-              var sIsBar = s.w >= scale * 7 && s.h <= scale * 4;
-              var ucIsBar = uc.w >= scale * 7 && uc.h <= scale * 4;
-              var sIsTall = s.h >= scale * 11;
+              var sIsBar = s.w >= scale * 6 && s.h <= scale * 4.5;
+              var ucIsBar = uc.w >= scale * 6 && uc.h <= scale * 4.5;
+              var sIsTall = s.h >= scale * 10;
               var limitY = (sIsBar || ucIsBar) ? vBarReach : sIsTall ? vOpReach : vAccentReach;
               if (dy <= limitY) {
                 take = true;

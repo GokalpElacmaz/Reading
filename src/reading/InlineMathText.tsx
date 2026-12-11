@@ -11,7 +11,8 @@ import type { Block, InlineRun } from '../pdf/types';
 function renderRuns(runs: InlineRun[]) {
   return runs.map((run) => {
     if (run.t === 'text') return run;
-    if (run.latex) return { ...run, latex: run.latex };
+    const tex = run.latex || run.tex;
+    if (tex) return { ...run, latex: tex };
     // No LaTeX for this run — either it was never worth recognising (these
     // short symbols are the characters extracted directly from the PDF, and
     // are intentionally not sent to OCR), or its recognition has not landed.
@@ -21,6 +22,9 @@ function renderRuns(runs: InlineRun[]) {
     return { t: 'text' as const, s: run.source };
   });
 }
+
+/** True when a plain inline math token is a Latin variable (e.g. D, g, k, a, t) that should be italicised in native serif text. */
+const ITALIC_VAR_RE = /^[A-Za-z](?:[A-Za-z0-9]?(?:['′])?)?$/;
 
 /** The block's runs, with any verified recognition that has landed for them. */
 function withRecognitions(docId: string, block: Block): InlineRun[] {
@@ -80,7 +84,17 @@ export function InlineMathText(props: {
           lineHeight: props.lineHeight,
         }}
       >
-        {runs.map((run) => ('s' in run ? run.s : run.source)).join('')}
+        {runs.map((run, idx) => {
+          if (run.t === 'text') return run.s;
+          if (ITALIC_VAR_RE.test(run.source)) {
+            return (
+              <Text key={idx} style={{ fontStyle: 'italic' }}>
+                {run.source}
+              </Text>
+            );
+          }
+          return run.source;
+        })}
       </Text>
     );
   }

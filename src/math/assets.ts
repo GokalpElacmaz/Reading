@@ -40,10 +40,12 @@ html,body{margin:0;padding:0;min-width:100%;width:max-content;background:transpa
    scroller can reach. Anchor it at the left and let the outer ScrollView do
    the navigation. */
 .katex-display{margin:0;text-align:left}
+#math.rich .katex{font-size:1.05em}
 </style>
 </head><body><div id="math"></div><script src="./katex.min.js"></script><script>
 window.draw=async function(tex,color,size,width,macros){try{
  var el=document.getElementById('math');
+ el.className='';
  el.style.transform='none';el.style.color=color;el.style.fontSize=size+'px';el.style.minWidth=width+'px';
  katex.render(tex,el,{displayMode:true,throwOnError:true,strict:'ignore',trust:false,output:'htmlAndMathml',macros:macros||{}});
  if(document.fonts&&document.fonts.ready)await document.fonts.ready;
@@ -72,6 +74,7 @@ window.draw=async function(tex,color,size,width,macros){try{
    and the catch below printed the raw LaTeX into the middle of the sentence. */
 window.drawRich=async function(runs,color,size,width,lineHeight,fontFamily,macros){try{
  var el=document.getElementById('math');
+ el.className='rich';
  el.innerHTML='';el.style.transform='none';el.style.display='block';el.style.boxSizing='border-box';
  el.style.width=width+'px';el.style.padding='0';el.style.whiteSpace='normal';el.style.color=color;
  el.style.fontSize=size+'px';el.style.lineHeight=lineHeight+'px';el.style.fontFamily=fontFamily;
