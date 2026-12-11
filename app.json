@@ -36,7 +36,7 @@
     "android": {
       "package": "com.gokalpelacmaz.reading",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#FBF9F5",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -70,7 +70,8 @@
         {
           "backgroundColor": "#FBF9F5",
           "dark": {
-            "backgroundColor": "#131210"
+            "backgroundColor": "#131210",
+            "image": "./assets/splash-icon-dark.png"
           },
           "resizeMode": "contain",
           "image": "./assets/splash-icon.png",

@@ -13,6 +13,7 @@ import React, {
 import {
   finishExtraction,
   getDocument,
+  getMeta,
   indexDocumentText,
   listDocuments,
   setDocStatus,
@@ -20,13 +21,15 @@ import {
 import { usePdfEngine } from '../pdf/PdfEngine';
 import { LAYOUT_VERSION, type ExtractedDoc } from '../pdf/types';
 import {
+  applyMathOcrEndpointOverride,
   mathOcrConfigured,
   mathOcrReachable,
   mathOcrService,
   resetMathOcrReachability,
-  recognizeEquation,
   shouldRecognizeInlineMath,
 } from '../math/ocr';
+import { evictEquationCropMemory } from '../math/equationCrop';
+import { createEquationRecognizer } from '../math/pageRecognition';
 import {
   adoptIndexedRecognitions,
   applyRecognitions,
@@ -96,6 +99,10 @@ type LibraryApi = {
   ingestArxiv(paper: ArxivPaper): Promise<ImportOutcome>;
   ensureProcessed(docId: string): Promise<void>;
   retryEquations(docId: string): void;
+  /** Retry a failed document extraction from scratch. */
+  retryDocument(docId: string): void;
+  /** Attach an arXiv LaTeX source to an existing PDF document and rebuild its reading view. */
+  linkArxivSource(docId: string, arxivInput: string): Promise<{ ok: boolean; message: string }>;
   /** Immediately rerender and reverify one PDF equation at higher quality. */
   reevaluateEquation(docId: string, blockIndex: number): Promise<boolean>;
   jobs: Record<string, JobState>;
@@ -145,23 +152,18 @@ function legacyArxivId(docId: string): string | null {
   }
 }
 
-/** The stamp arXiv prints down the left margin of every PDF it serves. */
-const ARXIV_STAMP = /arXiv[:\s]\s*((?:\d{4}\.\d{4,5})|(?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}))(v\d+)?/i;
-
 /**
  * The paper's arXiv number, from the PDF itself.
  *
  * A PDF shared out of Safari is the same paper as one added from the arXiv
  * screen, and its source is just as available — the app simply was not told
- * where it came from. The stamp in the margin says.
+ * where it came from. The stamp in the margin says. The engine reads it off
+ * the raw text layer and only in the stamp's own shape: the extracted prose
+ * is no place to look, because an abstract that cites "[arXiv:1206.4916]"
+ * names somebody else's paper.
  */
-function arxivIdFromText(doc: ExtractedDoc): string | null {
-  for (const block of doc.blocks) {
-    if (block.p > 2) break;
-    const m = block.s.match(ARXIV_STAMP);
-    if (m) return normalizeArxivId(m[1] + (m[2] ?? ''));
-  }
-  return null;
+function stampedArxivId(found: { arxivId?: string | null } | null | undefined): string | null {
+  return found?.arxivId ? normalizeArxivId(found.arxivId) : null;
 }
 
 /**
@@ -315,12 +317,33 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         doc = existing;
       } else {
         let built: ExtractedDoc | null = null;
+        // The submission already asked arXiv for, so the slower check after
+        // extraction does not ask again for a paper that has no source.
+        let asked: string | null = null;
         if (!source) {
           const known = legacyArxivId(docId);
           if (known) {
+            asked = known;
             setJob(docId, { phase: 'source', page: 0, total: 0 });
             const files = await fetchAndStoreSource(docId, known);
             if (files) source = { arxivId: known, files };
+          }
+        }
+        if (!source) {
+          // Look at the margin before extracting. A stamped paper's reading
+          // view comes from its source, and page one's text is all it takes to
+          // know that — the whole-document extraction would be thrown away.
+          let stamped: string | null = null;
+          try {
+            stamped = stampedArxivId(await engine.pageInfo(docId));
+          } catch {
+            stamped = null;
+          }
+          if (stamped && stamped !== asked) {
+            asked = stamped;
+            setJob(docId, { phase: 'source', page: 0, total: 0 });
+            const files = await fetchAndStoreSource(docId, stamped);
+            if (files) source = { arxivId: stamped, files };
           }
         }
 
@@ -372,8 +395,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
           // read from its source rather than recognised from its pixels.
           let files = source?.files ?? null;
           if (!files) {
-            const stamped = arxivIdFromText(extracted);
-            if (stamped) {
+            const stamped = stampedArxivId(extracted);
+            if (stamped && stamped !== asked) {
               setJob(docId, { phase: 'source', page: 0, total: 0 });
               files = await fetchAndStoreSource(docId, stamped);
             }
@@ -400,6 +423,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         // Block indexes can move whenever extraction improves. Old indexed
         // image files must not be displayed under a new figure block.
         clearFigureCache(docId);
+        evictEquationCropMemory(docId);
         writeText(layoutFile(docId), JSON.stringify(doc));
 
         // Text is ready now. Publish it before indexing so database work can
@@ -461,17 +485,26 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if (!reachable) {
+        if (!mathOcrConfigured()) {
+          // Equations are rendered directly from the PDF at full typographic
+          // clarity on-device — no need to show an error pill when no optional
+          // OCR server is configured.
+          setJob(docId, null);
+          refresh();
+          return;
+        }
         setJob(docId, {
           phase: 'equations',
           page: 0,
           total: outstanding.length,
-          blocked: mathOcrConfigured() ? 'offline' : 'unconfigured',
+          blocked: 'offline',
         });
         refresh();
         return;
       }
 
       const total = outstanding.length;
+      const recognize = createEquationRecognizer(engine, docId, doc);
       for (let position = 0; position < outstanding.length; position++) {
         const target = outstanding[position];
         setJob(docId, { phase: 'equations', page: position + 1, total, slow: true });
@@ -507,14 +540,12 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         const label = target.kind === 'block' ? `block ${target.block}` : `inline ${target.block}:${target.run}`;
         try {
           console.info('[math] rendering', label, 'page', crop.page);
-          const image = await engine.renderRegion(docId, crop.page, crop.region, crop.px, crop.quality);
-          const context = await engine.renderRegion(docId, crop.page, crop.context, crop.contextPx, 0.92);
-          console.info('[math] submitting', label);
-          const recognized = await recognizeEquation(image, context, crop.text, doc.ocrText);
+          const recognized = await recognize(crop, target.block, target.kind === 'run');
           if (!recognized?.verified) {
             recordRecognition(docId, target.anchor, {
               result: recognized ?? undefined,
-              state: 'rejected',
+              state: recognized?.verification?.action === 'retry' ? 'retryable' : 'rejected',
+              error: recognized?.verification?.reason,
               service,
             });
             console.info('[math] rejected', label);
@@ -624,6 +655,29 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       void drain();
     },
     [drain]
+  );
+
+  const retryDocument = useCallback(
+    (docId: string) => {
+      queue.current = [docId, ...queue.current.filter((id) => id !== docId)];
+      void drain();
+    },
+    [drain]
+  );
+
+  const linkArxivSource = useCallback(
+    async (docId: string, arxivInput: string): Promise<{ ok: boolean; message: string }> => {
+      const id = normalizeArxivId(arxivInput);
+      if (!id) return { ok: false, message: 'That does not look like an arXiv number.' };
+      const files = await fetchAndStoreSource(docId, id);
+      if (!files?.length) {
+        return { ok: false, message: `arXiv has no LaTeX source for ${id}.` };
+      }
+      // Rebuild immediately from the author's LaTeX source.
+      await processDocument(docId);
+      return { ok: true, message: `Upgraded to author LaTeX (${id}).` };
+    },
+    [processDocument]
   );
 
   const ingest = useCallback(
@@ -748,18 +802,10 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         // A manual correction gets more pixels and more surrounding context
         // than the background pass. PdfEngine serializes only the brief page
         // renders; this request does not wait behind the remaining OCR queue.
-        const image = await engine.renderRegion(docId, block.p, block.r, 1280, 0.96);
-        const context = await engine.renderRegion(
-          docId,
-          block.p,
-          // The manual path is intentionally more generous than background
-          // processing: the tap is explicit evidence that the first framing
-          // was wrong.
-          paddedRegion(block.r, 0.02, 2.0, 0.04),
-          1280,
-          0.96
-        );
-        const recognized = await recognizeEquation(image, context, block.raw, doc.ocrText, true);
+        const recognized = await createEquationRecognizer(engine, docId, doc)({
+          page: block.p, region: block.r, text: block.raw, px: 1280, quality: 0.96,
+          context: paddedRegion(block.r, 0.02, 2.0, 0.04), contextPx: 1280,
+        }, blockIndex, false, true);
         if (!recognized) throw new Error('The equation could not be read.');
 
         // Always overwrite the old decision. If the stronger pass cannot
@@ -769,7 +815,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         if (anchor) {
           recordRecognition(docId, anchor, {
             result: recognized,
-            state: recognized.verified ? 'verified' : 'rejected',
+            state: recognized.verified ? 'verified' : recognized.verification?.action === 'retry' ? 'retryable' : 'rejected',
+            error: recognized.verification?.reason,
             service: mathOcrService(),
           });
         }
@@ -794,6 +841,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const savedEndpoint = await getMeta('math_ocr_url').catch(() => null);
+      if (savedEndpoint !== null) applyMathOcrEndpointOverride(savedEndpoint);
       const docs = await listDocuments();
       if (cancelled) return;
       // Whether an earlier rejection still stands depends on the service's
@@ -845,13 +894,15 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       ingestArxiv,
       ensureProcessed,
       retryEquations,
+      retryDocument,
+      linkArxivSource,
       reevaluateEquation,
       jobs,
       layouts,
       lastImport,
       clearLastImport: () => setLastImport(null),
     }),
-    [ensureProcessed, importTexViaPicker, importViaPicker, ingest, jobs, lastImport, layouts, reevaluateEquation, refresh, retryEquations, version]
+    [ensureProcessed, importTexViaPicker, importViaPicker, ingest, ingestArxiv, jobs, lastImport, layouts, linkArxivSource, reevaluateEquation, refresh, retryDocument, retryEquations, version]
   );
 
   return <LibraryContext.Provider value={api}>{children}</LibraryContext.Provider>;

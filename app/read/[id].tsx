@@ -1,5 +1,7 @@
 import * as Haptics from 'expo-haptics';
+import { useKeepAwake } from 'expo-keep-awake';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -33,9 +35,11 @@ import { readLayout } from '../../src/library/documents';
 import { decodeFailure } from '../../src/library/errors';
 import { useLibrary, type JobState } from '../../src/library/LibraryProvider';
 import type { Block, ExtractedDoc } from '../../src/pdf/types';
+import { ContentsSheet } from '../../src/reading/ContentsSheet';
+import { EquationInspector } from '../../src/reading/EquationInspector';
 import { Figure } from '../../src/reading/Figure';
-import { MathEquation } from '../../src/reading/MathEquation';
 import { InlineMathText } from '../../src/reading/InlineMathText';
+import { MathEquation } from '../../src/reading/MathEquation';
 import { OriginalPage } from '../../src/reading/OriginalPage';
 import { depthForGap, ReEntry } from '../../src/reading/ReEntry';
 import { SwitchSheet } from '../../src/reading/SwitchSheet';
@@ -47,16 +51,24 @@ import {
   PAGE_PADDING,
   styleFor,
 } from '../../src/reading/typography';
-import { DEFAULT_SIZE_INDEX, READING_SIZES, fonts, useTheme } from '../../src/theme';
+import {
+  DEFAULT_SIZE_INDEX,
+  READING_SIZES,
+  fonts,
+  usePreferences,
+  useTheme,
+  type AppearanceMode,
+} from '../../src/theme';
+import { minutesLeft } from '../../src/util/time';
 
 const SAVE_DEBOUNCE = 700;
 const TIME_FLUSH = 30_000;
 
-/**
- * What the app is doing, in words. Recognition is the slow one — the model
- * needs seconds per formula — so it says so rather than leaving a spinner to
- * imply something is stuck.
- */
+function KeepAwakeGuard() {
+  useKeepAwake();
+  return null;
+}
+
 function jobLabel(job: JobState | undefined): string | null {
   if (!job) return null;
   switch (job.phase) {
@@ -67,27 +79,36 @@ function jobLabel(job: JobState | undefined): string | null {
     case 'figures':
       return null;
     case 'equations':
-      // Recognition is a background enhancement and does not block reading —
-      // but silence is not the same as "nothing to say". An equation the app
-      // never even tried to convert looks identical to one it tried and failed
-      // at, and both look like an app that cannot set mathematics.
-      if (job.blocked === 'unconfigured') {
-        return `${job.total} equation${job.total === 1 ? '' : 's'} shown as characters · no recognition service set`;
-      }
       if (job.blocked === 'offline') {
-        return `${job.total} equation${job.total === 1 ? '' : 's'} shown as characters · recognition offline`;
+        return `OCR server offline · equations shown from PDF`;
       }
-      return `converting equations · ${job.page} of ${job.total}`;
+      if (job.blocked === 'unconfigured') return null;
+      return `upgrading equations to LaTeX · ${job.page} of ${job.total}`;
   }
 }
+
+type InspectedEquation = {
+  index: number;
+  block: Block;
+  latex: string;
+  source: 'tex' | 'ocr' | 'pdf';
+  equationNumber: string | null;
+};
+
+const APPEARANCE_OPTIONS: { id: AppearanceMode; label: string; swatch: string; border: string }[] = [
+  { id: 'system', label: 'Auto', swatch: '#E8E3DA', border: '#928A7D' },
+  { id: 'light', label: 'Paper', swatch: '#FBF9F5', border: '#D7CFC1' },
+  { id: 'sepia', label: 'Sepia', swatch: '#F4ECD8', border: '#C9B896' },
+  { id: 'dark', label: 'Night', swatch: '#131210', border: '#46413B' },
+];
 
 export default function ReadScreen() {
   const { id, block } = useLocalSearchParams<{ id: string; block?: string }>();
   const docId = String(id);
-  // Arriving from a search hit: go straight to that passage, no re-entry card.
   const jumpTo = block != null && block !== '' ? Number(block) : NaN;
   const router = useRouter();
   const theme = useTheme();
+  const { appearance, setAppearance, keepAwake, setKeepAwake } = usePreferences();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const library = useLibrary();
@@ -102,16 +123,20 @@ export default function ReadScreen() {
   const [chromeVisible, setChromeVisible] = useState(true);
   const [sizePicker, setSizePicker] = useState(false);
   const [showSwitch, setShowSwitch] = useState(false);
+  const [contentsTab, setContentsTab] = useState<'contents' | 'marks' | 'find' | null>(null);
   const [originalPage, setOriginalPage] = useState<number | null>(null);
+  const [inspectedEq, setInspectedEq] = useState<InspectedEquation | null>(null);
+  const [preferCropMap, setPreferCropMap] = useState<Record<number, boolean>>({});
+  const [returnAnchor, setReturnAnchor] = useState<{ index: number; page: number } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [dismissedJobBanner, setDismissedJobBanner] = useState(false);
 
   const listRef = useRef<FlatList<Block>>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionStart = useRef<number | null>(null);
   const chromeAnim = useRef(new Animated.Value(1)).current;
 
-  // The library context object is rebuilt whenever anything in the library
-  // changes. Effects must reach it through a ref, or refreshing it from inside
-  // an effect re-triggers that effect forever.
   const libraryRef = useRef(library);
   libraryRef.current = library;
 
@@ -130,10 +155,24 @@ export default function ReadScreen() {
     [highlights]
   );
 
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, []);
+
   // ---- load -----------------------------------------------------------------
 
   useEffect(() => {
     let cancelled = false;
+    setDismissedJobBanner(false);
+    setReturnAnchor(null);
     (async () => {
       const stored = await getMeta('reading_size');
       if (!cancelled && stored != null) {
@@ -155,9 +194,6 @@ export default function ReadScreen() {
         if (cancelled) return;
         extracted = libraryRef.current.layouts[docId] ?? readLayout(docId);
       } else {
-        // Opening readable text must also resume any equations left blank by
-        // an offline/stale recognizer. This returns immediately for layouts
-        // and never blocks the reader.
         void libraryRef.current.ensureProcessed(docId);
       }
       if (cancelled) return;
@@ -175,8 +211,6 @@ export default function ReadScreen() {
       const depth = Number.isFinite(jumpTo) ? 'none' : depthForGap(row.last_read_at);
       setPhase(depth === 'none' ? 'reading' : 'reentry');
 
-      // Metadata and highlights are enhancements to an already readable
-      // layout. Fetch them after opening so SQLite indexing cannot block text.
       const [fresh, marks] = await Promise.all([getDocument(docId), listHighlights(docId)]);
       if (cancelled) return;
       if (fresh) setDoc(fresh);
@@ -187,37 +221,35 @@ export default function ReadScreen() {
     };
   }, [docId, jumpTo]);
 
-  // Figures and equations only start after the readable layout has been
-  // committed. Do not let an older `ensureProcessed` wait keep the opening
-  // screen mounted once that background phase is visibly under way.
+  // Keep layout synced when background processing or arXiv source linking produces a new layout.
   useEffect(() => {
-    if (phase !== 'loading') return;
-    const extracted = library.layouts[docId] ?? readLayout(docId);
-    if (!extracted) return;
-
-    let cancelled = false;
-    setLayout(extracted);
-    const wanted = Number.isFinite(jumpTo) ? jumpTo : doc?.pos_block ?? 0;
-    const start = Math.max(0, Math.min(wanted, extracted.blocks.length - 1));
-    setStartIndex(start);
-    setTopBlock(start);
-    const depth = Number.isFinite(jumpTo) ? 'none' : depthForGap(doc?.last_read_at ?? null);
-    setPhase(doc && depth !== 'none' ? 'reentry' : 'reading');
-
-    (async () => {
-      const row = await getDocument(docId);
-      if (!row || cancelled) return;
-      const marks = await listHighlights(docId);
-      if (cancelled) return;
-
-      setDoc(row);
-      setHighlights(marks);
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [doc, docId, jumpTo, library.layouts, phase]);
+    const published = library.layouts[docId];
+    if (!published) return;
+    if (phase === 'loading') {
+      let cancelled = false;
+      setLayout(published);
+      const wanted = Number.isFinite(jumpTo) ? jumpTo : doc?.pos_block ?? 0;
+      const start = Math.max(0, Math.min(wanted, published.blocks.length - 1));
+      setStartIndex(start);
+      setTopBlock(start);
+      const depth = Number.isFinite(jumpTo) ? 'none' : depthForGap(doc?.last_read_at ?? null);
+      setPhase(doc && depth !== 'none' ? 'reentry' : 'reading');
+      (async () => {
+        const row = await getDocument(docId);
+        if (!row || cancelled) return;
+        const marks = await listHighlights(docId);
+        if (cancelled) return;
+        setDoc(row);
+        setHighlights(marks);
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (published !== layout) {
+      setLayout(published);
+    }
+  }, [doc, docId, jumpTo, layout, library.layouts, phase]);
 
   // A scanned PDF has no text worth reflowing — go straight to the real pages.
   useEffect(() => {
@@ -231,10 +263,10 @@ export default function ReadScreen() {
   const flushPosition = useCallback(
     (index: number) => {
       if (!layout || !doc) return;
-      const block = layout.blocks[index];
+      const b = layout.blocks[index];
       savePosition(docId, {
         block: index,
-        page: block?.p ?? 1,
+        page: b?.p ?? 1,
         section: sections[index] ?? null,
         charsRead: layout.offsets[index] ?? 0,
       }).catch(() => undefined);
@@ -281,6 +313,31 @@ export default function ReadScreen() {
     if (phase === 'reading') schedulePositionSave(topBlock);
   }, [phase, schedulePositionSave, topBlock]);
 
+  // ---- navigation helpers ---------------------------------------------------
+
+  const jumpToBlock = useCallback(
+    (targetIndex: number, recordReturn = true) => {
+      if (!blocks.length) return;
+      const clamped = Math.max(0, Math.min(targetIndex, blocks.length - 1));
+      if (recordReturn && Math.abs(clamped - topBlock) >= 5) {
+        setReturnAnchor({ index: topBlock, page: blocks[topBlock]?.p ?? 1 });
+      }
+      setTopBlock(clamped);
+      listRef.current?.scrollToIndex({ index: clamped, animated: false, viewPosition: 0 });
+    },
+    [blocks, topBlock]
+  );
+
+  const jumpToPage = useCallback(
+    (page: number) => {
+      if (!blocks.length) return;
+      let target = blocks.findIndex((b) => b.p >= page);
+      if (target < 0) target = blocks.length - 1;
+      jumpToBlock(target, true);
+    },
+    [blocks, jumpToBlock]
+  );
+
   // ---- chrome ---------------------------------------------------------------
 
   const setChrome = useCallback(
@@ -304,14 +361,19 @@ export default function ReadScreen() {
   }, []);
 
   const toggleHighlight = useCallback(
-    async (index: number, block: Block) => {
-      if (block.t === 'figure' || block.t === 'math') return;
+    async (index: number, b: Block) => {
+      if (b.t === 'figure' || b.t === 'math') return;
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-      if (highlighted.has(index)) await removeHighlight(docId, index);
-      else await addHighlight(docId, index, block.p, block.s);
+      if (highlighted.has(index)) {
+        await removeHighlight(docId, index);
+        showToast('Mark removed');
+      } else {
+        await addHighlight(docId, index, b.p, b.s);
+        showToast('Passage marked');
+      }
       setHighlights(await listHighlights(docId));
     },
-    [docId, highlighted]
+    [docId, highlighted, showToast]
   );
 
   // ---- rendering ------------------------------------------------------------
@@ -329,14 +391,11 @@ export default function ReadScreen() {
             bodySize={layout?.bodySize ?? 10}
             fontSize={baseSize(sizeIndex)}
             macros={layout?.macros}
-            onPress={
-              item.latexFromSource
-                ? undefined
-                : async () => {
-                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
-                    return libraryRef.current.reevaluateEquation(docId, index);
-                  }
-            }
+            preferCrop={!!preferCropMap[index]}
+            onInspect={(info) => {
+              Haptics.selectionAsync().catch(() => undefined);
+              setInspectedEq({ index, block: item, ...info });
+            }}
             onLongPress={hasOriginal ? () => setOriginalPage(item.p) : undefined}
           />
         );
@@ -368,6 +427,7 @@ export default function ReadScreen() {
               contentContainerStyle={{ padding: CODE_PADDING }}
             >
               <Text
+                selectable
                 style={{
                   fontFamily: s.fontFamily,
                   fontSize: s.fontSize,
@@ -382,23 +442,38 @@ export default function ReadScreen() {
         );
       }
 
+      const markedStyle = isMarked
+        ? {
+            backgroundColor: theme.accentSoft,
+            borderLeftWidth: 2.5,
+            borderLeftColor: theme.accent,
+            borderRadius: 6,
+            paddingLeft: s.paddingLeft + 10,
+            paddingRight: 8,
+            paddingVertical: 5,
+            marginHorizontal: -10,
+          }
+        : { paddingLeft: s.paddingLeft };
+
       return (
         <Pressable
           onPress={toggleChrome}
           onLongPress={() => toggleHighlight(index, item)}
           delayLongPress={300}
-          style={{
-            marginTop: s.marginTop,
-            marginBottom: s.marginBottom,
-            paddingLeft: s.paddingLeft,
-          }}
+          style={[
+            {
+              marginTop: s.marginTop,
+              marginBottom: s.marginBottom,
+            },
+            markedStyle,
+          ]}
         >
           {item.runs?.some((run) => run.t === 'math') ? (
             <InlineMathText
               docId={docId}
               index={index}
               block={item}
-              width={contentWidth - s.paddingLeft}
+              width={contentWidth - s.paddingLeft - (isMarked ? 8 : 0)}
               fontSize={s.fontSize}
               lineHeight={s.lineHeight}
               fontFamily={s.fontFamily}
@@ -407,20 +482,14 @@ export default function ReadScreen() {
             />
           ) : (
             <Text
-              style={[
-                {
-                  fontSize: s.fontSize,
-                  lineHeight: s.lineHeight,
-                  fontFamily: s.fontFamily,
-                  fontWeight: s.fontWeight,
-                  fontStyle: s.fontStyle,
-                  color: s.faint ? theme.inkFaint : theme.ink,
-                },
-                isMarked && {
-                  backgroundColor: theme.accentSoft,
-                  borderRadius: 3,
-                },
-              ]}
+              style={{
+                fontSize: s.fontSize,
+                lineHeight: s.lineHeight,
+                fontFamily: s.fontFamily,
+                fontWeight: s.fontWeight,
+                fontStyle: s.fontStyle,
+                color: s.faint ? theme.inkFaint : theme.ink,
+              }}
             >
               {item.s}
             </Text>
@@ -428,7 +497,20 @@ export default function ReadScreen() {
         </Pressable>
       );
     },
-    [contentWidth, docId, hasOriginal, highlighted, sizeIndex, theme, toggleChrome, toggleHighlight]
+    [
+      contentWidth,
+      docId,
+      hasOriginal,
+      highlighted,
+      layout?.bodySize,
+      layout?.macros,
+      layout?.pageWidth,
+      preferCropMap,
+      sizeIndex,
+      theme,
+      toggleChrome,
+      toggleHighlight,
+    ]
   );
 
   const getItemLayout = useCallback(
@@ -443,13 +525,20 @@ export default function ReadScreen() {
   const progress = layout?.contentCharCount
     ? Math.min(1, (layout.offsets[topBlock] ?? 0) / layout.contentCharCount)
     : 0;
+  const pct = Math.round(progress * 100);
+  const remainingMin = layout?.contentCharCount
+    ? minutesLeft(Math.max(0, layout.contentCharCount - (layout.offsets[topBlock] ?? 0)))
+    : null;
   const currentPage = blocks[topBlock]?.p ?? doc?.pos_page ?? 1;
   const currentSection = sections[topBlock] ?? null;
+  const statusBanner = !dismissedJobBanner ? jobLabel(job) : null;
+
   // ---- states ---------------------------------------------------------------
 
   if (phase === 'loading') {
     return (
       <View style={[styles.center, { backgroundColor: theme.paper }]}>
+        <StatusBar style={theme.dark ? 'light' : 'dark'} />
         <ActivityIndicator color={theme.inkFaint} />
         <Text style={[styles.centerText, { color: theme.inkFaint }]}>
           {job?.phase === 'source' || job?.phase === 'text'
@@ -463,10 +552,11 @@ export default function ReadScreen() {
   if (phase === 'failed') {
     const failure = decodeFailure(doc?.error);
     return (
-      <View style={[styles.center, { backgroundColor: theme.paper }]}>
+      <View style={[styles.center, { backgroundColor: theme.paper, paddingHorizontal: 28 }]}>
+        <StatusBar style={theme.dark ? 'light' : 'dark'} />
         <Text style={[styles.centerText, { color: theme.inkSoft }]}>This one would not open.</Text>
         {failure ? (
-          <Text style={[styles.centerText, { color: theme.inkFaint }]}>
+          <Text style={[styles.centerText, { color: theme.inkFaint, textAlign: 'center' }]}>
             {failure.stage}: {failure.message}
           </Text>
         ) : null}
@@ -490,25 +580,29 @@ export default function ReadScreen() {
 
   if (phase === 'reentry' && doc && layout) {
     return (
-      <ReEntry
-        doc={doc}
-        blocks={layout.blocks}
-        section={doc.pos_section}
-        depth={depthForGap(doc.last_read_at) === 'rich' ? 'rich' : 'light'}
-        highlights={highlights}
-        onContinue={(index) => {
-          setStartIndex(index);
-          setTopBlock(index);
-          setPhase('reading');
-        }}
-      />
+      <>
+        <StatusBar style={theme.dark ? 'light' : 'dark'} />
+        <ReEntry
+          doc={doc}
+          blocks={layout.blocks}
+          section={doc.pos_section}
+          depth={depthForGap(doc.last_read_at) === 'rich' ? 'rich' : 'light'}
+          highlights={highlights}
+          onContinue={(index) => {
+            setStartIndex(index);
+            setTopBlock(index);
+            setPhase('reading');
+          }}
+        />
+      </>
     );
   }
 
-  const atEnd = topBlock >= blocks.length - 4;
-
   return (
     <View style={[styles.root, { backgroundColor: theme.paper }]}>
+      <StatusBar style={theme.dark ? 'light' : 'dark'} />
+      {keepAwake && phase === 'reading' ? <KeepAwakeGuard /> : null}
+
       <FlatList
         ref={listRef}
         data={blocks}
@@ -531,12 +625,12 @@ export default function ReadScreen() {
         }}
         contentContainerStyle={{
           paddingHorizontal: PAGE_PADDING,
-          paddingTop: insets.top + 54,
-          paddingBottom: insets.bottom + 120,
+          paddingTop: insets.top + 56,
+          paddingBottom: insets.bottom + 128,
         }}
         showsVerticalScrollIndicator={false}
         ListFooterComponent={
-          blocks.length && atEnd ? (
+          blocks.length ? (
             <EndOfDocument
               finished={!!doc?.finished_at}
               onFinish={async () => {
@@ -549,44 +643,101 @@ export default function ReadScreen() {
         }
       />
 
-      {/* Conversion carries on underneath the reading, and says so. Reading a
-          formula off the page takes seconds each, and a paper with hundreds of
-          them takes a long time — but the prose is already here, and every
-          equation drops into place as its own result arrives. */}
-      {job && (job.phase === 'source' || job.phase === 'text' || job.phase === 'equations') ? (
-        <Pressable
+      {/* Return-to-previous-spot pill after jumping via Contents, Marks, or Find */}
+      {returnAnchor ? (
+        <View
+          style={[
+            styles.returnWrap,
+            {
+              bottom: insets.bottom + (chromeVisible ? 48 : 18),
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.returnPill,
+              { backgroundColor: theme.raised, borderColor: theme.line },
+            ]}
+          >
+            <Pressable
+              onPress={() => {
+                const back = returnAnchor.index;
+                setReturnAnchor(null);
+                jumpToBlock(back, false);
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.returnText, { color: theme.accent }]}>
+                ← Back to p. {returnAnchor.page}
+              </Text>
+            </Pressable>
+            <Pressable onPress={() => setReturnAnchor(null)} hitSlop={8}>
+              <Text style={[styles.returnDismiss, { color: theme.inkFaint }]}>×</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Quiet highlight feedback toast */}
+      {toast ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.toast,
+            {
+              top: insets.top + (chromeVisible ? 58 : 16),
+              backgroundColor: theme.ink,
+            },
+          ]}
+        >
+          <Text style={[styles.toastText, { color: theme.paper }]}>{toast}</Text>
+        </View>
+      ) : null}
+
+      {/* Background OCR status banner (only shown when actively running or configured & offline) */}
+      {statusBanner && job ? (
+        <View
           style={[
             styles.working,
             {
-              bottom: insets.bottom + 16,
+              bottom: insets.bottom + (chromeVisible ? 46 : 16),
               backgroundColor: theme.raised,
               borderColor: theme.line,
             },
           ]}
-          pointerEvents={job.blocked ? 'auto' : 'none'}
-          onPress={job.blocked ? () => library.retryEquations(docId) : undefined}
         >
-          {/* Nothing is turning when nothing is being converted. A spinner over
-              a stopped pass is the thing that made this look like a hang. */}
-          {job.blocked ? null : <ActivityIndicator size="small" color={theme.inkFaint} />}
-          <Text style={[styles.workingText, { color: theme.inkFaint }]} numberOfLines={2}>
-            {jobLabel(job)}{job.blocked ? ' · tap to retry' : ''}
-          </Text>
-        </Pressable>
+          <Pressable
+            style={styles.workingBody}
+            disabled={!job.blocked}
+            onPress={job.blocked ? () => library.retryEquations(docId) : undefined}
+          >
+            {job.blocked ? null : <ActivityIndicator size="small" color={theme.inkFaint} />}
+            <Text style={[styles.workingText, { color: theme.inkFaint }]} numberOfLines={2}>
+              {statusBanner}
+              {job.blocked ? ' · tap to retry' : ''}
+            </Text>
+          </Pressable>
+          {job.blocked ? (
+            <Pressable onPress={() => setDismissedJobBanner(true)} hitSlop={10}>
+              <Text style={[styles.workingDismiss, { color: theme.inkFaint }]}>×</Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
-      {/* progress hairline — continuation, not a scoreboard */}
+      {/* Progress hairline — continuation, not a scoreboard */}
       <View style={[styles.progressTrack, { top: 0, backgroundColor: 'transparent' }]}>
         <View
           style={{
             height: 2,
             width: `${Math.max(0.4, progress * 100)}%`,
             backgroundColor: theme.accent,
-            opacity: 0.55,
+            opacity: 0.6,
           }}
         />
       </View>
 
+      {/* Top chrome bar */}
       <Animated.View
         pointerEvents={chromeVisible ? 'auto' : 'none'}
         style={[
@@ -610,57 +761,152 @@ export default function ReadScreen() {
           <Text style={[styles.barSwitch, { color: theme.inkFaint }]}>switch ⌄</Text>
         </Pressable>
 
-        <Pressable onPress={() => setSizePicker((v) => !v)} hitSlop={12} style={styles.iconButton}>
-          <Text style={[styles.icon, { color: sizePicker ? theme.accent : theme.inkSoft, fontSize: 17 }]}>
+        <Pressable
+          onPress={() => {
+            setSizePicker(false);
+            setContentsTab('contents');
+          }}
+          hitSlop={10}
+          style={styles.iconButton}
+          accessibilityLabel="Contents, marks, and search"
+        >
+          <Text style={[styles.navIcon, { color: theme.inkSoft }]}>≡</Text>
+        </Pressable>
+
+        <Pressable
+          onPress={() => setSizePicker((v) => !v)}
+          hitSlop={10}
+          style={styles.iconButton}
+          accessibilityLabel="Text size and paper theme"
+        >
+          <Text style={[styles.aaIcon, { color: sizePicker ? theme.accent : theme.inkSoft }]}>
             Aa
           </Text>
         </Pressable>
+
         {hasOriginal ? (
-          <Pressable onPress={() => setOriginalPage(currentPage)} hitSlop={12} style={styles.iconButton}>
+          <Pressable onPress={() => setOriginalPage(currentPage)} hitSlop={10} style={styles.iconButton}>
             <Text style={[styles.pageIcon, { color: theme.inkSoft }]}>p.{currentPage}</Text>
           </Pressable>
         ) : null}
       </Animated.View>
 
+      {/* Appearance & typography popover */}
       {chromeVisible && sizePicker ? (
         <View
           style={[
-            styles.sizeRow,
-            { top: insets.top + 52, backgroundColor: theme.raised, borderColor: theme.line },
+            styles.popover,
+            { top: insets.top + 54, backgroundColor: theme.raised, borderColor: theme.line },
           ]}
         >
-          {READING_SIZES.map((size, i) => (
-            <Pressable key={size} onPress={() => changeSize(i)} style={styles.sizeButton} hitSlop={6}>
-              <Text
-                style={{
-                  fontFamily: fonts.serif,
-                  fontSize: 12 + i * 3,
-                  color: i === sizeIndex ? theme.accent : theme.inkFaint,
-                  fontWeight: i === sizeIndex ? '700' : '400',
-                }}
+          <View style={styles.sizeRow}>
+            {READING_SIZES.map((size, i) => (
+              <Pressable
+                key={size}
+                onPress={() => changeSize(i)}
+                style={[
+                  styles.sizeButton,
+                  i === sizeIndex && { backgroundColor: theme.accentSoft },
+                ]}
+                hitSlop={4}
               >
-                A
-              </Text>
-            </Pressable>
-          ))}
+                <Text
+                  style={{
+                    fontFamily: fonts.serif,
+                    fontSize: 13 + i * 3,
+                    color: i === sizeIndex ? theme.accent : theme.inkFaint,
+                    fontWeight: i === sizeIndex ? '700' : '400',
+                  }}
+                >
+                  A
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          <View style={[styles.popoverRule, { backgroundColor: theme.line }]} />
+
+          <View style={styles.themeRow}>
+            {APPEARANCE_OPTIONS.map((opt) => {
+              const active = appearance === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setAppearance(opt.id)}
+                  style={styles.themeOption}
+                >
+                  <View
+                    style={[
+                      styles.swatch,
+                      {
+                        backgroundColor: opt.swatch,
+                        borderColor: active ? theme.accent : opt.border,
+                        borderWidth: active ? 2 : StyleSheet.hairlineWidth,
+                      },
+                    ]}
+                  />
+                  <Text
+                    style={[
+                      styles.themeLabel,
+                      {
+                        color: active ? theme.accent : theme.inkFaint,
+                        fontWeight: active ? '600' : '400',
+                      },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={[styles.popoverRule, { backgroundColor: theme.line }]} />
+
+          <Pressable
+            onPress={() => setKeepAwake(!keepAwake)}
+            style={styles.awakeRow}
+            hitSlop={4}
+          >
+            <Text style={[styles.awakeLabel, { color: theme.inkSoft }]}>Keep screen awake</Text>
+            <Text style={[styles.awakeVal, { color: keepAwake ? theme.accent : theme.inkFaint }]}>
+              {keepAwake ? 'On' : 'Off'}
+            </Text>
+          </Pressable>
         </View>
       ) : null}
 
+      {/* Interactive bottom location bar — tap to open Contents / Marks / Find */}
       <Animated.View
-        pointerEvents="none"
+        pointerEvents={chromeVisible ? 'auto' : 'none'}
         style={[
           styles.bottomBar,
-          { opacity: chromeAnim, paddingBottom: insets.bottom + 10, backgroundColor: theme.paper },
+          {
+            opacity: chromeAnim,
+            paddingBottom: insets.bottom + 10,
+            backgroundColor: theme.paper,
+            borderTopColor: theme.line,
+          },
         ]}
       >
-        <Text numberOfLines={1} style={[styles.location, { color: theme.inkFaint }]}>
-          {currentSection ?? doc?.title ?? ''}
-        </Text>
-        {hasOriginal ? (
-          <Text style={[styles.pageLabel, { color: theme.inkFaint }]}>
-            p. {currentPage} / {layout?.pageCount ?? '—'}
+        <Pressable
+          onPress={() => setContentsTab('contents')}
+          style={styles.bottomTap}
+          hitSlop={8}
+        >
+          <Text numberOfLines={1} style={[styles.location, { color: theme.inkFaint }]}>
+            {currentSection ?? doc?.title ?? ''}
           </Text>
-        ) : null}
+          <Text style={[styles.pageLabel, { color: theme.inkFaint }]}>
+            {[
+              pct > 0 ? `${pct}%` : null,
+              remainingMin && pct < 98 ? `${remainingMin}m` : null,
+              hasOriginal ? `p. ${currentPage}/${layout?.pageCount ?? '—'}` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </Text>
+        </Pressable>
       </Animated.View>
 
       {showSwitch ? (
@@ -680,11 +926,65 @@ export default function ReadScreen() {
         />
       ) : null}
 
+      {contentsTab ? (
+        <ContentsSheet
+          blocks={blocks}
+          sections={sections}
+          highlights={highlights}
+          currentBlock={topBlock}
+          pageCount={layout?.pageCount ?? doc?.page_count ?? 1}
+          isTexSource={layout?.source === 'tex'}
+          initialTab={contentsTab}
+          onJumpBlock={(idx) => jumpToBlock(idx, true)}
+          onJumpPage={jumpToPage}
+          onRemoveHighlight={async (blockIdx) => {
+            await removeHighlight(docId, blockIdx);
+            setHighlights(await listHighlights(docId));
+          }}
+          onLinkArxiv={
+            layout?.source === 'tex'
+              ? undefined
+              : async (arxivInput) => libraryRef.current.linkArxivSource(docId, arxivInput)
+          }
+          onClose={() => setContentsTab(null)}
+        />
+      ) : null}
+
+      {inspectedEq ? (
+        <EquationInspector
+          docId={docId}
+          block={inspectedEq.block}
+          latex={inspectedEq.latex}
+          source={inspectedEq.source}
+          equationNumber={inspectedEq.equationNumber}
+          hasOriginal={hasOriginal}
+          preferCrop={!!preferCropMap[inspectedEq.index]}
+          onTogglePreferCrop={() => {
+            const idx = inspectedEq.index;
+            setPreferCropMap((prev) => ({ ...prev, [idx]: !prev[idx] }));
+          }}
+          onRecheck={
+            inspectedEq.source === 'tex'
+              ? undefined
+              : async () => {
+                  const ok = await libraryRef.current.reevaluateEquation(docId, inspectedEq.index);
+                  if (ok) {
+                    setPreferCropMap((prev) => ({ ...prev, [inspectedEq.index]: false }));
+                  }
+                  return ok;
+                }
+          }
+          onOpenPage={hasOriginal ? () => setOriginalPage(inspectedEq.block.p) : undefined}
+          onClose={() => setInspectedEq(null)}
+        />
+      ) : null}
+
       {hasOriginal && originalPage != null && doc ? (
         <OriginalPage
           docId={docId}
           page={originalPage}
           pageCount={layout?.pageCount ?? doc.page_count ?? 1}
+          onSyncReader={layout?.scanned ? undefined : (p) => jumpToPage(p)}
           onClose={() => {
             if (layout?.scanned) router.back();
             else setOriginalPage(null);
@@ -714,17 +1014,40 @@ const styles = StyleSheet.create({
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 14 },
   working: {
     position: 'absolute',
-    left: 22,
-    right: 22,
+    left: 20,
+    right: 20,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 10,
     paddingVertical: 9,
     paddingHorizontal: 13,
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  workingBody: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 },
   workingText: { fontSize: 12.5, letterSpacing: 0.2, flexShrink: 1 },
+  workingDismiss: { fontSize: 18, lineHeight: 20, paddingHorizontal: 4 },
+  returnWrap: { position: 'absolute', left: 0, right: 0, alignItems: 'center' },
+  returnPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  returnText: { fontSize: 13, fontWeight: '600' },
+  returnDismiss: { fontSize: 16, lineHeight: 18 },
+  toast: {
+    position: 'absolute',
+    alignSelf: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  toastText: { fontSize: 12.5, fontWeight: '500' },
   centerText: { fontSize: 14 },
   centerLink: { fontSize: 15 },
   progressTrack: { position: 'absolute', left: 0, right: 0, height: 2 },
@@ -735,52 +1058,75 @@ const styles = StyleSheet.create({
     top: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingBottom: 10,
-    gap: 4,
+    gap: 2,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  iconButton: { paddingHorizontal: 8, paddingVertical: 4, minWidth: 32, alignItems: 'center' },
+  iconButton: { paddingHorizontal: 7, paddingVertical: 4, minWidth: 30, alignItems: 'center' },
   icon: { fontSize: 28, lineHeight: 30 },
-  pageIcon: { fontSize: 13 },
-  barTitleWrap: { flex: 1, alignItems: 'center' },
+  navIcon: { fontSize: 20, lineHeight: 24 },
+  aaIcon: { fontSize: 16, fontWeight: '500' },
+  pageIcon: { fontSize: 12.5 },
+  barTitleWrap: { flex: 1, alignItems: 'center', paddingHorizontal: 4 },
   barTitle: { fontSize: 14, fontWeight: '600', maxWidth: '100%' },
   barSwitch: { fontSize: 10.5, marginTop: 1, letterSpacing: 0.3 },
-  sizeRow: {
+  popover: {
     position: 'absolute',
     right: 12,
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 12,
+    width: 240,
+    padding: 14,
+    borderRadius: 16,
     borderWidth: StyleSheet.hairlineWidth,
+    gap: 12,
   },
-  sizeButton: { paddingHorizontal: 6, paddingVertical: 2 },
+  sizeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  sizeButton: {
+    flex: 1,
+    height: 36,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  popoverRule: { height: StyleSheet.hairlineWidth },
+  themeRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 6,
+  },
+  themeOption: { flex: 1, alignItems: 'center', gap: 5 },
+  swatch: { width: 32, height: 22, borderRadius: 6 },
+  themeLabel: { fontSize: 11 },
+  awakeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 2,
+  },
+  awakeLabel: { fontSize: 13 },
+  awakeVal: { fontSize: 13, fontWeight: '600' },
   bottomBar: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  bottomTap: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 16,
+    gap: 14,
     paddingHorizontal: 20,
     paddingTop: 10,
   },
   location: { flex: 1, fontSize: 11.5 },
   pageLabel: { fontSize: 11.5 },
-  figureToast: {
-    position: 'absolute',
-    alignSelf: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  figureToastText: { fontSize: 11.5 },
   code: { borderRadius: 8, borderWidth: StyleSheet.hairlineWidth },
   end: { alignItems: 'center', paddingTop: 40, gap: 20 },
   endRule: { width: 40, height: StyleSheet.hairlineWidth },

@@ -1,16 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 
+import { figureBus } from '../library/figureBus';
 import { installMathRenderer } from '../math/assets';
+import {
+  getCachedEquationCrop,
+  loadEquationCrop,
+  type CachedEquationCrop,
+} from '../math/equationCrop';
 import {
   equationRenderKey,
   getEquationRenderSize,
   saveEquationRenderSize,
 } from '../math/renderCache';
 import { blockAnchor, getRecognition, type RecognitionResult } from '../math/results';
-import { figureBus } from '../library/figureBus';
+import { usePdfEngine } from '../pdf/PdfEngine';
 import type { Block } from '../pdf/types';
+import { sourceFile } from '../storage/paths';
 import { fonts, useTheme } from '../theme';
 
 function separateTag(latex: string) {
@@ -37,11 +44,7 @@ const SUB: Record<string, string> = {
 };
 
 /**
- * PDF text is structurally incomplete, but it is good enough for a typeset
- * placeholder while image recognition runs. Keeping this in KaTeX avoids the
- * visibly different Georgia/Unicode equation that used to appear first.
- *
- * Only ever call this on a block that `provisionalIsHonest` allows. See there.
+ * Fallback provisional KaTeX builder when no PDF source exists to crop from.
  */
 export function provisionalLatex(source: string | undefined): string {
   let value = (source ?? '').trim();
@@ -87,54 +90,27 @@ export function provisionalLatex(source: string | undefined): string {
   return number ? `${value}\\tag{${number}}` : value;
 }
 
-/**
- * Whether the flattened glyphs of this block may stand in as typeset maths.
- *
- * They may when the page set the formula on one baseline, because then `raw`
- * is the equation read left to right. They may not when it took several: a
- * fraction arrives as its numerator, then the line carrying the "=", then its
- * denominator, and concatenating those gives `2Z 1 Z² + Z + 4 c = , Λ = − .
- * (4) Lˆ 2 Lˆ²`. KaTeX accepts that — it is syntactically fine — and sets it
- * confidently as `2Z1Z² + Z + 4c =, Λ = −.(4)L^`, which is not the author's
- * equation and does not announce itself as anything other than one. The same
- * class of silent failure as the layout-version drift: everything parses,
- * nothing is right.
- *
- * Set as plain characters instead, the reader can see it is a stand-in.
- */
 export function provisionalIsHonest(block: Block): boolean {
   if (block.latexFromSource) return true;
   return (block.rows ?? 1) <= 1;
 }
 
-function provisionalFor(block: Block): string {
-  return provisionalIsHonest(block) ? provisionalLatex(block.s || block.raw) : '';
+function verifiedLatexFor(block: Block, stored: RecognitionResult | null): string {
+  if (block.latexFromSource) return block.latex ?? '';
+  if (stored?.verified && stored.latex) return stored.latex;
+  return block.latex ?? '';
 }
 
 /**
- * What to typeset: the author's LaTeX where the block has it, a verified
- * recognition, or the page's own glyphs while neither exists.
- */
-function latexFor(block: Block, stored: RecognitionResult | null): string {
-  if (block.latexFromSource) return block.latex ?? provisionalFor(block);
-  if (stored?.verified) return stored.latex;
-  return block.latex ?? provisionalFor(block);
-}
-
-/**
- * A display equation, set as type.
+ * A display equation, always crisp and legible — online or offline.
  *
- * There is deliberately no picture here. A slice of the original page is a
- * photograph of a formula: it cannot be resized with the rest of the text, it
- * is unreadable at a phone's column width unless it is scaled by guesswork,
- * and it arrives minutes after the prose does, so the paper reads as a column
- * of empty grey boxes while the conversion grinds. Every equation the reader
- * shows is LaTeX — the author's own where arXiv had the source, recognised
- * where it did not.
- *
- * Until the verified LaTeX lands, the glyphs the page set stand in its place —
- * unshapely, but every symbol is there and it wraps. It is replaced in place
- * the moment recognition finishes.
+ * 1. Author TeX (arXiv / local .tex) or verified OCR LaTeX → typeset via KaTeX.
+ * 2. Any PDF equation without verified LaTeX (or when KaTeX fails, or when the
+ *    reader chooses Original in the inspector) → on-demand, lossless,
+ *    paper-matched PDF crop scaled to match the reader's chosen `Aa` type size,
+ *    with horizontal scrolling for wide formulas so nothing is ever squished.
+ * 3. Tap any equation to inspect (pinch-zoom, compare, copy LaTeX, recheck,
+ *    or jump to the original page).
  */
 export function MathEquation(props: {
   docId: string;
@@ -145,123 +121,232 @@ export function MathEquation(props: {
   bodySize: number;
   fontSize: number;
   macros?: Record<string, string>;
-  onPress?: () => Promise<boolean> | boolean | void;
+  preferCrop?: boolean;
+  onInspect?: (info: {
+    latex: string;
+    source: 'tex' | 'ocr' | 'pdf';
+    equationNumber: string | null;
+  }) => void;
   onLongPress?: () => void;
 }) {
   const theme = useTheme();
+  const engine = usePdfEngine();
   const web = useRef<WebView>(null);
   const [uri, setUri] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [stored, setStored] = useState(() => getRecognition(props.docId, blockAnchor(props.block)));
-  const [latex, setLatex] = useState(() => latexFor(props.block, stored));
+  const [verifiedLatex, setVerifiedLatex] = useState(() => verifiedLatexFor(props.block, stored));
   const [height, setHeight] = useState(Math.max(46, props.fontSize * 2.4));
   const [naturalWidth, setNaturalWidth] = useState(props.width);
   const [failed, setFailed] = useState(false);
-  const [recheck, setRecheck] = useState<'idle' | 'checking' | 'rejected'>('idle');
-  const tagged = separateTag(latex);
+
+  const canCrop = Boolean(props.block.r && sourceFile(props.docId).exists);
+  const tint = useMemo(
+    () => ({ bg: theme.paper, fg: theme.ink }),
+    [theme.ink, theme.paper]
+  );
+
+  // If we have neither verified LaTeX nor a PDF to crop, fall back to honest
+  // provisional LaTeX for single-row formulas.
+  const activeLatex = verifiedLatex
+    ? verifiedLatex
+    : !canCrop && provisionalIsHonest(props.block)
+      ? provisionalLatex(props.block.s || props.block.raw)
+      : '';
+
+  const useCrop = Boolean(
+    canCrop && (props.preferCrop || !activeLatex || failed)
+  );
+
+  const [crop, setCrop] = useState<CachedEquationCrop | null>(() =>
+    props.block.r
+      ? getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint)
+      : null
+  );
+
+  const tagged = separateTag(activeLatex);
   const storedNumber = stored?.number ?? null;
   const equationNumber = tagged.number ?? storedNumber;
   const viewportWidth = Math.max(120, props.width - (equationNumber ? 58 : 0));
   const renderKey = equationRenderKey(tagged.body, props.fontSize, viewportWidth);
-  // WebKit reports fractional glyph bounds while React Native lays the
-  // WebView out in device pixels. Keep a small protected tail so the last
-  // glyph is never exactly on (or fractionally beyond) the clipping edge.
   const overflows = naturalWidth > viewportWidth + 1;
   const renderedWidth = overflows ? naturalWidth + 24 : viewportWidth;
-  // Give a wide formula plenty of runway past its final glyph. Stopping with
-  // the last symbol pinned to the phone's edge makes dense source equations
-  // difficult to inspect and can look like clipping even when nothing is
-  // technically cut off.
-  const scrollTail = overflows ? Math.max(120, Math.round(viewportWidth * 0.4)) : 0;
+  const scrollTail = overflows ? Math.max(96, Math.round(viewportWidth * 0.35)) : 0;
 
-  useEffect(() => {
-    installMathRenderer().then(setUri).catch(() => setFailed(true));
-  }, []);
-
-  // Recognition fills equations in one at a time and can run for a long while
-  // over a paper with no source. Each one upgrades itself in place as its own
-  // result lands, rather than the document waiting for all of them.
+  // Pick up background OCR upgrades or manual rechecks in place.
   useEffect(() => {
     const refresh = () => {
-      // The block in hand is the reader's layout. Re-reading the whole
-      // doc.json here, once per equation row, was a full parse of the
-      // document for every formula that scrolled into view.
       const next = getRecognition(props.docId, blockAnchor(props.block));
       setStored(next);
-      const value = latexFor(props.block, next);
-      setLatex(value);
-      if (value) {
-        setFailed(false);
-      }
+      const value = verifiedLatexFor(props.block, next);
+      setVerifiedLatex(value);
+      if (value) setFailed(false);
     };
-    // A row may mount after its equation finished while it was off-screen.
     refresh();
     return figureBus.on(props.docId, props.index, refresh);
   }, [props.block, props.block.latex, props.block.raw, props.block.s, props.docId, props.index]);
 
+  // Load KaTeX WebView asset only when actually typesetting LaTeX.
   useEffect(() => {
-    if (!loaded) return;
+    if (useCrop || !activeLatex) return;
+    installMathRenderer().then(setUri).catch(() => setFailed(true));
+  }, [activeLatex, useCrop]);
+
+  // Lazy on-demand paper-matched crop render for PDF equations.
+  useEffect(() => {
+    if (!useCrop || !props.block.r) return;
+    const cached = getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint);
+    if (cached) {
+      setCrop(cached);
+      return;
+    }
+    let cancelled = false;
+    void loadEquationCrop(engine, props.docId, props.block.p, props.block.r, tint).then((res) => {
+      if (!cancelled && res) setCrop(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [engine, props.block.p, props.block.r, props.docId, tint, useCrop]);
+
+  useEffect(() => {
+    if (useCrop || !loaded || !tagged.body) return;
     web.current?.injectJavaScript(
-      // Authors define their own shorthand (\be, \boldell, \oneover). When an
-      // equation comes from arXiv source it is written in those terms, so the
-      // definitions have to travel with it or KaTeX cannot read it.
       `window.draw(${JSON.stringify(tagged.body)},${JSON.stringify(theme.ink)},${props.fontSize},${Math.floor(
         viewportWidth
       )},${JSON.stringify(props.macros ?? {})});true;`
     );
-  }, [loaded, props.fontSize, props.macros, tagged.body, theme.ink, viewportWidth]);
+  }, [loaded, props.fontSize, props.macros, tagged.body, theme.ink, useCrop, viewportWidth]);
 
   useEffect(() => {
+    if (useCrop) return;
     setNaturalWidth(viewportWidth);
     const cached = getEquationRenderSize(props.docId, renderKey);
     if (cached) {
       setNaturalWidth(Math.max(viewportWidth, cached.width));
       setHeight(cached.height);
     }
-  }, [props.docId, renderKey, tagged.body, viewportWidth]);
+  }, [props.docId, renderKey, tagged.body, useCrop, viewportWidth]);
 
-  const requestRecheck = async () => {
-    if (!props.onPress || recheck === 'checking') return;
-    setRecheck('checking');
-    try {
-      const accepted = await props.onPress();
-      setRecheck(accepted === false ? 'rejected' : 'idle');
-      if (accepted === false) setTimeout(() => setRecheck('idle'), 2600);
-    } catch {
-      setRecheck('rejected');
-      setTimeout(() => setRecheck('idle'), 2600);
-    }
+  const openInspector = () => {
+    const source: 'tex' | 'ocr' | 'pdf' = props.block.latexFromSource
+      ? 'tex'
+      : verifiedLatex
+        ? 'ocr'
+        : 'pdf';
+    props.onInspect?.({
+      latex: verifiedLatex,
+      source,
+      equationNumber,
+    });
   };
 
-  if (failed && latex) {
+  // ---- Route 1: Paper-matched on-device PDF equation crop -------------------
+  if (useCrop) {
+    if (!crop) {
+      // Brief ~30ms stand-in while pdf.js renders the equation into PNG.
+      return (
+        <Pressable
+          onPress={openInspector}
+          onLongPress={props.onLongPress}
+          delayLongPress={420}
+        >
+          <PlainEquation block={props.block} width={props.width} fontSize={props.fontSize} />
+        </Pressable>
+      );
+    }
+
+    const ptW = crop.w / crop.scale;
+    const ptH = crop.h / crop.scale;
+    const bodyPt = Math.max(7, props.bodySize || 10);
+    // Match surrounding prose scale with a touch of breathing room for subscripts.
+    const mag = (props.fontSize / bodyPt) * 1.06;
+    const maxHeight = Math.max(460, props.width * 1.45);
+    let displayW = Math.max(24, Math.round(ptW * mag));
+    let displayH = Math.max(22, Math.round(ptH * mag));
+    if (displayH > maxHeight) {
+      const ratio = maxHeight / displayH;
+      displayH = Math.round(maxHeight);
+      displayW = Math.max(24, Math.round(displayW * ratio));
+    }
+
+    const cropOverflows = displayW > props.width - 4;
+    const cropContentW = cropOverflows ? displayW + 24 : props.width;
+
     return (
-      <Pressable onPress={requestRecheck} onLongPress={props.onLongPress} delayLongPress={450}>
-        {recheck !== 'idle' ? (
-          <Text style={[styles.fallbackRecheck, { color: theme.inkFaint }]}>
-            {recheck === 'checking' ? 'rechecking equation…' : 'could not verify a correction'}
-          </Text>
-        ) : null}
+      <View style={[styles.cropWrap, { width: props.width }]}>
+        {cropOverflows ? (
+          <ScrollView
+            horizontal
+            bounces={false}
+            alwaysBounceHorizontal={false}
+            directionalLockEnabled
+            nestedScrollEnabled
+            showsHorizontalScrollIndicator
+            style={{ width: props.width }}
+            contentContainerStyle={{
+              width: cropContentW,
+              paddingVertical: 6,
+              paddingRight: 20,
+              alignItems: 'center',
+            }}
+          >
+            <Pressable
+              onPress={openInspector}
+              onLongPress={props.onLongPress}
+              delayLongPress={420}
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={props.block.s || props.block.raw || `Equation on page ${props.block.p}`}
+              accessibilityHint="Tap to inspect or zoom this equation"
+            >
+              <Image
+                source={{ uri: crop.uri }}
+                style={{ width: displayW, height: displayH }}
+                resizeMode="contain"
+                fadeDuration={90}
+              />
+            </Pressable>
+          </ScrollView>
+        ) : (
+          <Pressable
+            onPress={openInspector}
+            onLongPress={props.onLongPress}
+            delayLongPress={420}
+            style={styles.cropCenter}
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={props.block.s || props.block.raw || `Equation on page ${props.block.p}`}
+            accessibilityHint="Tap to inspect or zoom this equation"
+          >
+            <Image
+              source={{ uri: crop.uri }}
+              style={{ width: displayW, height: displayH }}
+              resizeMode="contain"
+              fadeDuration={90}
+            />
+          </Pressable>
+        )}
+      </View>
+    );
+  }
+
+  // ---- Route 2: Plain fallback when no LaTeX and no backing PDF exist -------
+  if (!activeLatex || !uri || failed) {
+    return (
+      <Pressable
+        onPress={openInspector}
+        onLongPress={props.onLongPress}
+        delayLongPress={420}
+      >
         <PlainEquation block={props.block} width={props.width} fontSize={props.fontSize} />
       </Pressable>
     );
   }
 
-  // No LaTeX for this one — recognition has not reached it yet, is not
-  // configured, or would not commit to what it read. Show the characters the
-  // page itself set. An empty row waiting for a result that may never arrive
-  // is indistinguishable from an equation the app failed to render, and it is
-  // what "the equations aren't rendered" looks like from the outside.
-  if (!latex || !uri) {
-    return <PlainEquation block={props.block} width={props.width} fontSize={props.fontSize} />;
-  }
-
+  // ---- Route 3: KaTeX native typesetting (author TeX or verified OCR) -------
   return (
     <View style={[styles.wrap, { width: props.width, height }]}>
-      {recheck !== 'idle' ? (
-        <Text style={[styles.recheck, { color: theme.inkFaint }]}>
-          {recheck === 'checking' ? 'rechecking equation…' : 'could not verify a correction'}
-        </Text>
-      ) : null}
       <View style={styles.equationRow}>
         <ScrollView
           horizontal
@@ -279,13 +364,13 @@ export function MathEquation(props: {
         >
           <Pressable
             style={{ width: renderedWidth, height }}
-            onPress={requestRecheck}
+            onPress={openInspector}
             onLongPress={props.onLongPress}
-            delayLongPress={450}
+            delayLongPress={420}
             accessible
-            accessibilityRole={props.onPress ? 'button' : 'text'}
-            accessibilityLabel={latex ? props.block.s || tagged.body : 'Equation being converted'}
-            accessibilityHint={props.onPress ? 'Rechecks and corrects this equation' : undefined}
+            accessibilityRole="button"
+            accessibilityLabel={props.block.s || tagged.body || 'Equation'}
+            accessibilityHint="Tap to inspect this equation"
           >
             <WebView
               ref={web}
@@ -338,8 +423,7 @@ export function MathEquation(props: {
 }
 
 /**
- * The equation as characters: `(∂_t-Δ)^s u(x,t) = f(u(x,t))`. Not typesetting,
- * but every symbol is there and it wraps, which is more than a grey box does.
+ * Quiet text fallback while a crop renders or when no PDF/LaTeX is available.
  */
 function PlainEquation({
   block,
@@ -352,7 +436,7 @@ function PlainEquation({
 }) {
   const theme = useTheme();
   const body = (block.s || block.raw || '').trim();
-  if (!body) return <View style={{ width, height: fontSize }} />;
+  if (!body) return <View style={{ width, height: fontSize * 1.8 }} />;
   return (
     <View style={[styles.plainWrap, { width }]}>
       <Text
@@ -369,10 +453,10 @@ function PlainEquation({
 
 const styles = StyleSheet.create({
   wrap: { marginTop: 8, marginBottom: 20, overflow: 'visible' },
+  cropWrap: { marginTop: 10, marginBottom: 22 },
+  cropCenter: { alignItems: 'center', paddingVertical: 6 },
   equationRow: { flexDirection: 'row', alignItems: 'center' },
   number: { width: 58, paddingLeft: 6, fontFamily: fonts.serif, fontSize: 13, textAlign: 'right' },
-  recheck: { position: 'absolute', top: -10, left: 8, zIndex: 2, fontSize: 11 },
-  fallbackRecheck: { textAlign: 'center', fontSize: 11 },
   web: { opacity: 0.99 },
   plainWrap: { marginTop: 10, marginBottom: 20, alignItems: 'center' },
   plain: { fontFamily: fonts.serif, textAlign: 'center' },

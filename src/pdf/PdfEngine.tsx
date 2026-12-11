@@ -30,7 +30,20 @@ type Job = {
   onProgress?: (p: ExtractProgress) => void;
 };
 
-export type PdfPageInfo = { pages: number; width: number; height: number };
+export type PdfPageInfo = {
+  pages: number;
+  width: number;
+  height: number;
+  /** The submission number from arXiv's margin stamp, when page one has one. */
+  arxivId?: string | null;
+};
+
+export type EquationCropResult = {
+  base64: string;
+  w: number;
+  h: number;
+  scale: number;
+};
 
 export type PdfEngineApi = {
   ready: boolean;
@@ -44,6 +57,14 @@ export type PdfEngineApi = {
     targetPx: number,
     quality?: number
   ): Promise<string>;
+  /** Render a paper-matched, lossless PNG crop of an equation with exact PDF point scale. */
+  renderEquationCrop(
+    docId: string,
+    page: number,
+    rect: { x: number; y: number; w: number; h: number },
+    targetPx: number,
+    tint: { bg: string; fg: string }
+  ): Promise<EquationCropResult>;
   renderPage(docId: string, page: number, targetPx: number): Promise<string>;
 };
 
@@ -277,6 +298,23 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
               )},${quality ?? 0.72},1)`
           );
           return payload;
+        }),
+      renderEquationCrop: (docId, page, rect, targetPx, tint) =>
+        enqueue(async () => {
+          await ensureOpen(docId);
+          const { payload, info } = await call(
+            'equation crop',
+            (id) =>
+              `window.RE.region(${id},${page},${rect.x},${rect.y},${rect.w},${rect.h},${Math.round(
+                targetPx
+              )},1,1,0.08,"png",${JSON.stringify(tint.bg)},${JSON.stringify(tint.fg)})`
+          );
+          return {
+            base64: payload,
+            w: Number(info?.w) || 0,
+            h: Number(info?.h) || 0,
+            scale: Number(info?.scale) || 1,
+          };
         }),
       renderPage: (docId, page, targetPx) =>
         enqueue(async () => {

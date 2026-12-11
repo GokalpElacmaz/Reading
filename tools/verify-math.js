@@ -101,6 +101,9 @@ async function run(file, health) {
   let valid = 0;
   const rows = [];
   const traced = [];
+  const recognizePage = health?.pageVerifier ? engine.pageRecognizer(pdf, doc, {
+    endpoint: ENDPOINT, cache: CACHE, trace: !!REPORT, service: health,
+  }) : null;
 
   for (const { index, block } of sample) {
     const { tight, context } = await engine.displayCrops(pdf, block);
@@ -125,13 +128,17 @@ async function run(file, health) {
 
     if (DO_OCR && health) {
       try {
-        const { result } = await engine.recognize(
+        const result = recognizePage ? await recognizePage({
+          page: block.p, region: block.r, text: block.raw,
+          context: engine.paddedRegion(block.r, 0.01, 1.25, 0.025),
+          px: 800, quality: 0.82, contextPx: 960,
+        }, index) : (await engine.recognize(
           { endpoint: ENDPOINT, cache: CACHE, trace: !!REPORT },
           tight.base64,
           context.base64,
           block.raw,
           doc.ocrText
-        );
+        )).result;
         sent++;
         row.latex = result.latex || '';
         row.draft = result.draft || '';

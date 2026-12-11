@@ -90,8 +90,6 @@ export function Figure({
     };
   }, [uri]);
 
-  if (!uri) return null;
-
   const fallbackAspect = block.a && block.a > 0.05 && block.a < 40 ? block.a : 1.4;
   const aspect = natural ? natural.w / natural.h : fallbackAspect;
 
@@ -106,6 +104,24 @@ export function Figure({
   }
   const height = Math.min(boxWidth / aspect, width * 1.6);
 
+  if (!uri) {
+    return (
+      <View style={styles.wrap}>
+        <View
+          style={[
+            styles.frame,
+            {
+              width: Math.min(width, boxWidth),
+              height: Math.max(80, Math.min(height, width * 0.7)),
+              backgroundColor: theme.raised,
+              borderColor: theme.line,
+            },
+          ]}
+        />
+      </View>
+    );
+  }
+
   return (
     <Pressable onPress={onPress} style={styles.wrap}>
       <View
@@ -114,7 +130,7 @@ export function Figure({
           {
             width: boxWidth,
             height,
-            backgroundColor: '#FFFFFF',
+            backgroundColor: theme.dark ? '#F5F2EA' : '#FFFFFF',
             borderColor: theme.line,
           },
         ]}
@@ -124,7 +140,7 @@ export function Figure({
           source={{ uri }}
           style={{ width: boxWidth, height }}
           resizeMode="contain"
-          fadeDuration={120}
+          fadeDuration={140}
         />
       </View>
     </Pressable>

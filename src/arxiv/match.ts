@@ -34,18 +34,85 @@ const SYMBOL: Record<string, string> = {
   div: '÷', cdot: '·', approx: '≈', simeq: '≃', sim: '∼', equiv: '≡',
   leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', propto: '∝',
   rightarrow: '→', to: '→', leftarrow: '←', in: '∈', subset: '⊂',
-  cup: '∪', cap: '∩', forall: '∀', exists: '∃', langle: '⟨', rangle: '⟩',
+  cup: '∪', cap: '∩', forall: '∀', exists: '∃', langle: '<', rangle: '>',
+  ell: 'ℓ', hbar: 'ℏ', dagger: '†', otimes: '⊗', oplus: '⊕', star: '⋆',
+  ast: '∗', circ: '∘', perp: '⊥', parallel: '∥', mapsto: '↦', Rightarrow: '⇒',
+  Leftarrow: '⇐', leftrightarrow: '↔', Leftrightarrow: '⇔', emptyset: '∅',
+  notin: '∉', subseteq: '⊆', supset: '⊃', ll: '≪', gg: '≫', wedge: '∧',
+  vee: '∨', prime: '′', ldots: '...', dots: '...', cdots: '···', lt: '<', gt: '>',
 };
 
 const COMMAND = /\\([A-Za-z]+)\s*/g;
-const NOISE = /[\s{}$&\\,;:!~^_()[\]|'"]/g;
+const NOISE = /[\s{}$&\\,;:!~^_()[\]|'"\u0300-\u036f]/g;
 
-function signature(value: string, limit = 160): string {
+/**
+ * The same symbol in the encodings the two sides happen to choose: angle
+ * brackets alone come as ⟨ 〈 ‹ < and `\langle`, a prime as ′ or ', and a
+ * centred dot as · or ⋅.
+ */
+function canonical(value: string): string {
   return value
-    .replace(COMMAND, (_, name: string) => SYMBOL[name] ?? ' ')
+    .replace(/[⟨〈‹\u2329]/g, '<')
+    .replace(/[⟩〉›\u232A]/g, '>')
+    .replace(/[⋅∙]/g, '·')
+    .replace(/[−–]/g, '-');
+}
+
+function signature(value: string, limit = 2000): string {
+  return canonical(value.replace(COMMAND, (_, name: string) => SYMBOL[name] ?? ' '))
     .replace(NOISE, '')
     .toLowerCase()
     .slice(0, limit);
+}
+
+/**
+ * The author's shorthand spelled out. `\<\cO_1\>` and the page's "⟨O₁⟩" are
+ * the same characters only once `\<` is `\langle` and `\cO` is `\mathcal{O}`;
+ * compared as written, a paper that defines its notation — most of them —
+ * matched almost none of its equations.
+ */
+export function expandMacros(tex: string, macros: Record<string, string>, depth = 0): string {
+  if (depth > 4 || !tex.includes('\\')) return tex;
+  let changed = false;
+  let out = '';
+  let i = 0;
+  while (i < tex.length) {
+    if (tex[i] !== '\\') { out += tex[i++]; continue; }
+    let j = i + 1;
+    while (j < tex.length && /[A-Za-z]/.test(tex[j])) j++;
+    if (j === i + 1) j = Math.min(tex.length, i + 2);
+    const name = tex.slice(i, j);
+    const body = macros[name];
+    if (body == null || body.length > 400) { out += name; i = j; continue; }
+    const params = Math.max(0, ...[...body.matchAll(/#(\d)/g)].map((m) => Number(m[1])));
+    const args: string[] = [];
+    let k = j;
+    for (let n = 0; n < params; n++) {
+      while (k < tex.length && /\s/.test(tex[k])) k++;
+      if (tex[k] === '{') {
+        let level = 0, e = k;
+        for (; e < tex.length; e++) {
+          if (tex[e] === '\\') { e++; continue; }
+          if (tex[e] === '{') level++;
+          else if (tex[e] === '}' && --level === 0) break;
+        }
+        args.push(tex.slice(k + 1, e));
+        k = e + 1;
+      } else if (tex[k] === '\\') {
+        let e = k + 1;
+        while (e < tex.length && /[A-Za-z]/.test(tex[e])) e++;
+        args.push(tex.slice(k, Math.max(e, k + 2)));
+        k = Math.max(e, k + 2);
+      } else {
+        args.push(tex[k] ?? '');
+        k++;
+      }
+    }
+    out += ' ' + body.replace(/#(\d)/g, (_w, n: string) => args[Number(n) - 1] ?? '') + ' ';
+    i = k;
+    changed = true;
+  }
+  return changed ? expandMacros(out, macros, depth + 1) : out;
 }
 
 /**
@@ -120,13 +187,13 @@ export function matchSourceToBlocks(
   minimumSimilarity = 0.45
 ): MatchResult {
   const matched = new Map<number, string>();
-  const sourceSignatures = equations.map((e) => signature(e.tex));
+  const sourceSignatures = equations.map((e) => bag(expandMacros(e.tex, macros)));
 
   const candidates: { block: number; source: number; score: number }[] = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     if (block.t !== 'math' || !block.raw) continue;
-    const target = signature(block.raw);
+    const target = bag(block.raw);
     if (target.length < 8) continue;
     for (let j = 0; j < equations.length; j++) {
       const score = similarity(target, sourceSignatures[j]);

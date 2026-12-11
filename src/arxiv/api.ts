@@ -1,4 +1,4 @@
-import { inflate } from 'pako';
+import { Inflate } from 'pako';
 
 /**
  * arXiv client. Two jobs: offer what was posted today, and fetch one paper by
@@ -98,11 +98,45 @@ const BROWSE_CATEGORIES = [
   'gr-qc', 'hep-th', 'astro-ph.CO', 'quant-ph', 'math-ph', 'math.DG', 'math.AP',
 ];
 
-export async function fetchRecent(count = 10): Promise<ArxivPaper[]> {
-  const query = BROWSE_CATEGORIES.map((c) => `cat:${c}`).join('+OR+');
+export const ARXIV_CATEGORIES = [
+  { id: 'all', label: 'All' },
+  { id: 'gr-qc', label: 'GR-QC' },
+  { id: 'hep-th', label: 'HEP-Th' },
+  { id: 'quant-ph', label: 'Quant-Ph' },
+  { id: 'math-ph', label: 'Math-Ph' },
+  { id: 'astro-ph.CO', label: 'Cosmology' },
+  { id: 'cs.LG', label: 'ML' },
+  { id: 'cs.AI', label: 'AI' },
+] as const;
+
+export async function fetchRecent(count = 10, category?: string): Promise<ArxivPaper[]> {
+  const query =
+    category && category !== 'all'
+      ? `cat:${encodeURIComponent(category)}`
+      : BROWSE_CATEGORIES.map((c) => `cat:${c}`).join('+OR+');
   const url =
     `${API}?search_query=${query}&sortBy=submittedDate&sortOrder=descending` +
     `&start=0&max_results=${Math.min(50, Math.max(1, count))}`;
+  const xml = await polite(async () => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`arXiv returned ${res.status}`);
+    return res.text();
+  });
+  return parseFeed(xml);
+}
+
+/** Search arXiv by title, author, or topic keywords. */
+export async function searchPapers(rawQuery: string, count = 12): Promise<ArxivPaper[]> {
+  const clean = rawQuery.trim().replace(/\s+/g, ' ');
+  if (!clean) return [];
+  const terms = clean
+    .split(' ')
+    .filter(Boolean)
+    .map((t) => `all:${encodeURIComponent(t)}`)
+    .join('+AND+');
+  const url =
+    `${API}?search_query=${terms}&sortBy=relevance&sortOrder=descending` +
+    `&start=0&max_results=${Math.min(30, Math.max(1, count))}`;
   const xml = await polite(async () => {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`arXiv returned ${res.status}`);
@@ -126,24 +160,241 @@ export async function fetchPaper(id: string): Promise<ArxivPaper | null> {
 // e-print source
 // ---------------------------------------------------------------------------
 
-/** Minimal tar reader: 512-byte headers, name at 0, octal size at 124. */
-function untar(bytes: Uint8Array): { name: string; data: Uint8Array }[] {
-  const files: { name: string; data: Uint8Array }[] = [];
-  const text = (o: number, n: number) => {
-    let s = '';
-    for (let i = o; i < o + n && bytes[i]; i++) s += String.fromCharCode(bytes[i]);
-    return s.trim();
-  };
-  for (let off = 0; off + 512 <= bytes.length; ) {
-    const name = text(off, 100);
-    if (!name) break;
-    const size = parseInt(text(off + 124, 12), 8) || 0;
-    const type = String.fromCharCode(bytes[off + 156] || 48);
-    const start = off + 512;
-    if (type === '0' || type === '\0') files.push({ name, data: bytes.slice(start, start + size) });
-    off = start + Math.ceil(size / 512) * 512;
+/**
+ * A submission is its text plus its figures, and the figures are almost all
+ * of it: a 1 MB paper can ship as a 200 MB tarball of uncompressed EPS. Only
+ * the text is wanted, so the download is capped and the archive is read as a
+ * stream — every figure is decompressed a chunk at a time and dropped, never
+ * held. A submission over the cap is treated as having no source, and the
+ * paper is read from its PDF instead.
+ */
+const MAX_EPRINT_BYTES = 40_000_000;
+/** Text kept from one archive; a real paper's .tex and .bbl are rarely 1 MB. */
+const MAX_SOURCE_BYTES = 16_000_000;
+const MAX_FILE_BYTES = 6_000_000;
+
+/**
+ * `.tex` is the usual extension, but arXiv accepts extensionless main files
+ * and `.ltx`, and a submission's `.bbl` holds the bibliography the author's
+ * BibTeX produced — without it the references are simply missing.
+ */
+const WANTED = (name: string) =>
+  /\.(tex|ltx|bbl|sty|cls)$/i.test(name) || !/\.[A-Za-z0-9]{1,5}$/.test(name);
+
+class TooLarge extends Error {}
+
+async function download(url: string): Promise<Uint8Array | null> {
+  const controller = new AbortController();
+  const res = await fetch(url, { signal: controller.signal });
+  if (!res.ok) throw new Error(`arXiv e-print returned ${res.status}`);
+  const declared = Number(res.headers.get('content-length'));
+  if (declared > MAX_EPRINT_BYTES) {
+    controller.abort();
+    return null;
   }
-  return files;
+  const reader = (res.body as any)?.getReader?.() as ReadableStreamDefaultReader<Uint8Array> | undefined;
+  if (!reader) {
+    // No streaming body (older runtimes): the declared length was the guard.
+    const whole = new Uint8Array(await res.arrayBuffer());
+    return whole.length > MAX_EPRINT_BYTES ? null : whole;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MAX_EPRINT_BYTES) {
+      controller.abort();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+function headerText(bytes: Uint8Array, o: number, n: number): string {
+  let s = '';
+  for (let i = o; i < o + n && bytes[i]; i++) s += String.fromCharCode(bytes[i]);
+  return s.trim();
+}
+
+/** A tar header carries a checksum; anything else is a single-file submission. */
+function isTarHeader(h: Uint8Array): boolean {
+  if (h.length < 512) return false;
+  const stored = parseInt(headerText(h, 148, 8), 8);
+  if (!Number.isFinite(stored)) return false;
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
+  return sum === stored;
+}
+
+/**
+ * Reads a tar a chunk at a time, keeping only the entries `WANTED` admits.
+ * GNU long names (`L`) and pax paths (`x`) are honoured, since a submission
+ * nested a few directories deep is otherwise filed under a truncated name.
+ */
+class TarStream {
+  files: { name: string; data: Uint8Array }[] = [];
+  done = false;
+  private header = new Uint8Array(512);
+  private headerFill = 0;
+  private remaining = 0;
+  private padding = 0;
+  private body: Uint8Array | null = null;
+  private bodyFill = 0;
+  private kind = '';
+  private name = '';
+  private longName: string | null = null;
+  private kept = 0;
+
+  push(chunk: Uint8Array) {
+    let i = 0;
+    while (i < chunk.length && !this.done) {
+      if (this.remaining > 0) {
+        const n = Math.min(this.remaining, chunk.length - i);
+        if (this.body) this.body.set(chunk.subarray(i, i + n), this.bodyFill);
+        this.bodyFill += n;
+        this.remaining -= n;
+        i += n;
+        if (this.remaining === 0) this.finishEntry();
+      } else if (this.padding > 0) {
+        const n = Math.min(this.padding, chunk.length - i);
+        this.padding -= n;
+        i += n;
+      } else {
+        const n = Math.min(512 - this.headerFill, chunk.length - i);
+        this.header.set(chunk.subarray(i, i + n), this.headerFill);
+        this.headerFill += n;
+        i += n;
+        if (this.headerFill === 512) this.startEntry();
+      }
+    }
+  }
+
+  private startEntry() {
+    this.headerFill = 0;
+    const h = this.header;
+    const name = headerText(h, 0, 100);
+    if (!name) {
+      this.done = true;
+      return;
+    }
+    const prefix = headerText(h, 257, 6) === 'ustar' ? headerText(h, 345, 155) : '';
+    const size = parseInt(headerText(h, 124, 12), 8) || 0;
+    this.kind = String.fromCharCode(h[156] || 48);
+    this.name = this.longName ?? (prefix ? `${prefix}/${name}` : name);
+    if (this.kind !== 'L' && this.kind !== 'x') this.longName = null;
+    const meta = this.kind === 'L' || this.kind === 'x';
+    const file = this.kind === '0' || this.kind === '\0';
+    const keep = meta
+      ? size < 65536
+      : file && size > 0 && size < MAX_FILE_BYTES && WANTED(this.name);
+    if (keep && !meta) {
+      this.kept += size;
+      if (this.kept > MAX_SOURCE_BYTES) throw new TooLarge();
+    }
+    this.body = keep ? new Uint8Array(size) : null;
+    this.bodyFill = 0;
+    this.remaining = size;
+    this.padding = (512 - (size % 512)) % 512;
+    if (size === 0) this.finishEntry();
+  }
+
+  private finishEntry() {
+    const data = this.body;
+    this.body = null;
+    if (!data) return;
+    if (this.kind === 'L') {
+      this.longName = headerText(data, 0, data.length);
+    } else if (this.kind === 'x') {
+      const path = asText(data).match(/^\d+ path=(.*)$/m);
+      if (path) this.longName = path[1];
+    } else {
+      this.files.push({ name: this.name, data });
+    }
+  }
+}
+
+/** Accumulates a non-tar stream (a single gzipped .tex), up to the text cap. */
+class PlainStream {
+  chunks: Uint8Array[] = [];
+  size = 0;
+  push(chunk: Uint8Array) {
+    this.size += chunk.length;
+    if (this.size > MAX_SOURCE_BYTES) throw new TooLarge();
+    this.chunks.push(chunk.slice());
+  }
+  bytes(): Uint8Array {
+    const out = new Uint8Array(this.size);
+    let at = 0;
+    for (const c of this.chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  }
+}
+
+/**
+ * The archive's wanted entries, read without ever holding the decompressed
+ * whole. Returns `plain` for a submission that is one file and not a tar.
+ */
+export function readEprint(raw: Uint8Array): { files: { name: string; data: Uint8Array }[]; plain: Uint8Array | null } {
+  let tar: TarStream | null = null;
+  let plain: PlainStream | null = null;
+  const lead: Uint8Array[] = [];
+  let leadSize = 0;
+  const route = (chunk: Uint8Array) => {
+    if (tar) return tar.push(chunk);
+    if (plain) return plain.push(chunk);
+    // Decide on the first 512 bytes whether this is a tar at all.
+    lead.push(chunk.slice());
+    leadSize += chunk.length;
+    if (leadSize < 512) return;
+    const head = new Uint8Array(leadSize);
+    let at = 0;
+    for (const c of lead) {
+      head.set(c, at);
+      at += c.length;
+    }
+    lead.length = 0;
+    if (isTarHeader(head)) {
+      tar = new TarStream();
+      tar.push(head);
+    } else {
+      plain = new PlainStream();
+      plain.push(head);
+    }
+  };
+
+  const gzipped = raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+  if (gzipped) {
+    const inflator = new Inflate();
+    inflator.onData = (chunk: Uint8Array) => route(chunk);
+    const STEP = 1 << 16;
+    for (let i = 0; i < raw.length && !inflator.ended; i += STEP) {
+      inflator.push(raw.subarray(i, i + STEP), i + STEP >= raw.length);
+      if (inflator.err) throw new Error(inflator.msg || 'corrupt e-print');
+      if ((tar as TarStream | null)?.done) break;
+    }
+  } else {
+    route(raw);
+  }
+  // Fewer than 512 bytes in all: a very short single file.
+  if (!tar && !plain && leadSize) {
+    plain = new PlainStream();
+    for (const c of lead) plain.push(c);
+  }
+  const t = tar as TarStream | null;
+  const p = plain as PlainStream | null;
+  return { files: t?.files ?? [], plain: p ? p.bytes() : null };
 }
 
 function asText(bytes: Uint8Array): string {
@@ -161,6 +412,30 @@ function asText(bytes: Uint8Array): string {
 export type SourceFile = { name: string; text: string };
 
 /**
+ * The submission's text files from the raw e-print bytes, or null when the
+ * author uploaded a PDF with no source, or the source is too large to hold.
+ */
+export function sourceFilesFromEprint(raw: Uint8Array): SourceFile[] | null {
+  if (raw.length > 4 && raw[0] === 0x25 && raw[1] === 0x50) return null; // "%P" — a PDF
+  let read: ReturnType<typeof readEprint>;
+  try {
+    read = readEprint(raw);
+  } catch (e) {
+    if (e instanceof TooLarge) return null;
+    throw e;
+  }
+  if (read.plain) {
+    if (read.plain.length > 4 && read.plain[0] === 0x25 && read.plain[1] === 0x50) return null;
+    const text = asText(read.plain);
+    return /\\(documentclass|begin\{document\}|input|bye)/.test(text) ? [{ name: 'main.tex', text }] : null;
+  }
+  const files = read.files
+    .map((f) => ({ name: f.name, text: asText(f.data) }))
+    .filter((f) => /\\(documentclass|begin\{|section|bibitem|end\{|def|newcommand)/.test(f.text));
+  return files.length ? files : null;
+}
+
+/**
  * Returns the submission's .tex files, or null when the author uploaded a PDF
  * with no source.
  *
@@ -172,35 +447,10 @@ export type SourceFile = { name: string; text: string };
 export async function fetchSourceFiles(id: string): Promise<SourceFile[] | null> {
   const clean = normalizeArxivId(id);
   if (!clean) return null;
-  const buffer = await polite(async () => {
-    const res = await fetch(`https://arxiv.org/e-print/${clean}`);
-    if (!res.ok) throw new Error(`arXiv e-print returned ${res.status}`);
-    return res.arrayBuffer();
-  });
-
-  const raw = new Uint8Array(buffer);
-  if (raw.length > 4 && raw[0] === 0x25 && raw[1] === 0x50) return null; // "%P" — a PDF
-
-  let plain: Uint8Array;
-  try {
-    plain = inflate(raw);
-  } catch {
-    plain = raw; // already uncompressed
+  const raw = await polite(() => download(`https://arxiv.org/e-print/${clean}`));
+  if (!raw) {
+    console.warn(`[arxiv] ${clean}: source over ${MAX_EPRINT_BYTES / 1e6} MB, reading the PDF instead`);
+    return null;
   }
-
-  // A single-file submission is just the .tex; anything else is a tar.
-  const entries = untar(plain);
-  if (!entries.length) {
-    const text = asText(plain);
-    return /\\(documentclass|begin\{document\})/.test(text) ? [{ name: 'main.tex', text }] : null;
-  }
-  // `.tex` is the usual extension, but arXiv accepts extensionless main files
-  // and `.ltx`, and a submission's `.bbl` holds the bibliography the author's
-  // BibTeX produced — without it the references are simply missing.
-  const files = entries
-    .filter((f) => /\.(tex|ltx|bbl|sty|cls)$/i.test(f.name) || !/\.[A-Za-z0-9]{1,5}$/.test(f.name))
-    .filter((f) => f.data.length > 0 && f.data.length < 6_000_000)
-    .map((f) => ({ name: f.name, text: asText(f.data) }))
-    .filter((f) => /\\(documentclass|begin\{|section|bibitem|end\{|def|newcommand)/.test(f.text));
-  return files.length ? files : null;
+  return sourceFilesFromEprint(raw);
 }

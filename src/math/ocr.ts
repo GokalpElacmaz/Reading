@@ -1,5 +1,98 @@
-const ENDPOINT = process.env.EXPO_PUBLIC_MATH_OCR_URL?.trim();
+const ENV_ENDPOINT = process.env.EXPO_PUBLIC_MATH_OCR_URL?.trim() ?? '';
 const MIN_CONFIDENCE = 0.86;
+export const OCR_DISABLED_SENTINEL = '__disabled__';
+
+let overrideEndpoint: string | null = null;
+
+/** Turn "192.168.0.10:8000" or "http://host:8000/" into a clean /v1/equation URL. */
+export function normalizeOcrEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let url = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  url = url.replace(/\/+$/, '');
+  if (!/\/v1\/equation$/i.test(url)) {
+    url = `${url}/v1/equation`;
+  }
+  return url;
+}
+
+export function getMathOcrEndpoint(): string {
+  if (overrideEndpoint === OCR_DISABLED_SENTINEL) return '';
+  if (overrideEndpoint !== null) return overrideEndpoint;
+  return ENV_ENDPOINT;
+}
+
+/** Apply a persisted override value read from SQLite meta (`null` = unset). */
+export function applyMathOcrEndpointOverride(stored: string | null): string {
+  overrideEndpoint = stored;
+  resetMathOcrReachability();
+  return getMathOcrEndpoint();
+}
+
+/** Compute the value to persist in SQLite meta and update the live endpoint. */
+export function prepareMathOcrEndpoint(raw: string): { stored: string; active: string } {
+  const normalized = normalizeOcrEndpoint(raw);
+  const stored = normalized || (ENV_ENDPOINT ? OCR_DISABLED_SENTINEL : '');
+  overrideEndpoint = stored || null;
+  resetMathOcrReachability();
+  return { stored, active: getMathOcrEndpoint() };
+}
+
+export type MathOcrHealth = {
+  ok: boolean;
+  ready?: boolean;
+  model?: string;
+  verifier?: string | null;
+  error?: string;
+};
+
+export async function checkMathOcrHealth(customUrl?: string): Promise<MathOcrHealth> {
+  const endpoint = customUrl != null ? normalizeOcrEndpoint(customUrl) : getMathOcrEndpoint();
+  if (!endpoint) return { ok: false, error: 'No server address set' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4_000);
+  try {
+    const healthUrl = endpoint.replace(/\/v1\/equation$/i, '/health');
+    const res = await fetch(healthUrl, { signal: controller.signal });
+    if (!res.ok) return { ok: false, error: `Server returned HTTP ${res.status}` };
+    const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    return {
+      ok: true,
+      ready: data?.ready !== false,
+      model: typeof data?.model === 'string' ? data.model : undefined,
+      verifier: typeof data?.pageVerifier === 'string'
+        ? data.pageVerifier
+        : typeof data?.verifier === 'string'
+          ? data.verifier
+          : null,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      error: e?.name === 'AbortError' ? 'Connection timed out' : String(e?.message ?? 'Unreachable'),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export type EquationRect = { x: number; y: number; w: number; h: number };
+export type EquationVerification = {
+  action: 'accept' | 'recrop' | 'review' | 'retry';
+  reason: string;
+  model: string;
+  checks: Record<string, unknown>;
+  attempts: unknown[];
+  cropRect?: EquationRect;
+  cropAttempt?: number;
+};
+export type EquationEvidence = {
+  pageImage: string;
+  cropRect: EquationRect;
+  precedingText: string;
+  followingText: string;
+  cropAttempt: number;
+};
 
 export type MathOcrResult = {
   latex: string;
@@ -8,10 +101,12 @@ export type MathOcrResult = {
   verified: boolean;
   /** Equation number as printed, when the formula carried one. */
   number: string | null;
+  verification?: EquationVerification;
+  retryRect?: EquationRect;
 };
 
 export function mathOcrConfigured() {
-  return !!ENDPOINT;
+  return !!getMathOcrEndpoint();
 }
 
 /**
@@ -47,6 +142,11 @@ export function shouldRecognizeInlineMath(source: string | undefined): boolean {
 let reachableAt = 0;
 let reachable = false;
 let service: string | null = null;
+let pageVerification = false;
+
+export function mathOcrNeedsPage() {
+  return pageVerification;
+}
 
 export function resetMathOcrReachability() {
   reachableAt = 0;
@@ -77,15 +177,20 @@ function stable(value: unknown): string {
 }
 
 export async function mathOcrReachable(): Promise<boolean> {
-  if (!ENDPOINT) return false;
+  const endpoint = getMathOcrEndpoint();
+  if (!endpoint) return false;
   if (Date.now() - reachableAt < 60_000) return reachable;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3_000);
   try {
-    const health = ENDPOINT.replace(/\/v1\/equation$/, '/health');
+    const health = endpoint.replace(/\/v1\/equation$/, '/health');
     const res = await fetch(health, { signal: controller.signal });
     reachable = res.ok;
-    if (res.ok) service = stable(await res.json().catch(() => null));
+    if (res.ok) {
+      const health = await res.json().catch(() => null);
+      service = stable(health);
+      pageVerification = typeof health?.pageVerifier === 'string' && !!health.pageVerifier;
+    }
   } catch {
     reachable = false;
   } finally {
@@ -115,9 +220,11 @@ export async function recognizeEquation(
   contextBase64?: string,
   pageText?: string,
   pageTextIsOcr?: boolean,
-  forceRecheck = false
+  forceRecheck = false,
+  evidence?: EquationEvidence
 ): Promise<MathOcrResult | null> {
-  if (!ENDPOINT) return null;
+  const endpoint = getMathOcrEndpoint();
+  if (!endpoint) return null;
 
   const controller = new AbortController();
   // A phone may not be on the same LAN as the local model. Recognition is an
@@ -130,7 +237,7 @@ export async function recognizeEquation(
   // half-converted document.
   const timer = setTimeout(() => controller.abort(), 240_000);
   try {
-    const response = await fetch(ENDPOINT, {
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -152,6 +259,7 @@ export async function recognizeEquation(
         // server run the wider second crop even if the first pass would have
         // satisfied its normal fast-path checks.
         forceRecheck: forceRecheck || undefined,
+        ...evidence,
       }),
       signal: controller.signal,
     });
@@ -162,6 +270,8 @@ export async function recognizeEquation(
       confidence?: unknown;
       verified?: unknown;
       number?: unknown;
+      verification?: EquationVerification;
+      retryRect?: EquationRect;
     };
     const raw = typeof value.latex === 'string' ? cleanLatex(value.latex) : '';
     const split = splitEquationNumber(raw);
@@ -170,8 +280,14 @@ export async function recognizeEquation(
     const confidence = typeof value.confidence === 'number' ? value.confidence : 0;
     const draft = typeof value.draft === 'string' ? cleanLatex(value.draft) : raw;
     const verified = value.verified === true;
-    if (!latex || latex.length > 12_000) return null;
-    return { latex, draft, confidence, verified: verified && confidence >= MIN_CONFIDENCE, number };
+    if ((!latex && !value.verification) || latex.length > 12_000) return null;
+    return {
+      latex, draft, confidence, number,
+      verified: !!latex && verified && confidence >= MIN_CONFIDENCE &&
+        (!value.verification || value.verification.action === 'accept'),
+      verification: value.verification,
+      retryRect: value.retryRect,
+    };
   } finally {
     clearTimeout(timer);
   }

@@ -71,11 +71,12 @@ export function estimateHeight(block: Block, contentWidth: number, sizeIndex: nu
   }
 
   if (block.t === 'math') {
-    // A display equation is typeset, not photographed, so there is no aspect
-    // ratio to go on. Its LaTeX is a good proxy: a one-line formula is short,
-    // and an `aligned` body is long in proportion to its rows.
-    const tex = block.latex ?? block.s;
-    const lines = 1 + (tex.match(/\\\\/g)?.length ?? 0);
+    const tex = block.latex ?? block.s ?? block.raw ?? '';
+    if (!block.latex && block.a && block.a > 0.2 && block.a < 25) {
+      const h = Math.min(contentWidth / block.a, contentWidth * 0.85);
+      return Math.max(54, Math.round(h)) + s.marginTop + s.marginBottom;
+    }
+    const lines = Math.max(block.rows ?? 1, 1 + (tex.match(/\\\\/g)?.length ?? 0));
     const tall = /\\(?:frac|sqrt|int|sum|prod|binom|begin\{(?:array|[bpvV]?matrix)\})/.test(tex);
     const perLine = s.fontSize * (tall ? 2.6 : 1.9);
     const wrapped = Math.ceil(tex.length / Math.max(24, contentWidth / (s.fontSize * 0.42)));

@@ -1,22 +1,9 @@
-"""Image-to-LaTeX for documents that have no LaTeX to recover.
+"""Image-to-LaTeX for documents that have no author-provided TeX.
 
-Two stages, because neither alone is good enough:
-
-1. **UniMERNet base** reads the formula off the page. It is trained on real
-   printed mathematics and gets the structure right — fractions, limits,
-   matrices, scripts — far more reliably than a general model does.
-2. **Claude, looking at the same image**, checks that transcription against
-   what is actually printed and returns the LaTeX it believes is correct. This
-   is where the special characters get settled: a draft that says `\rho` where
-   the page shows `\varrho`, or drops a prime, or invents a subscript, is only
-   catchable by something that can see both.
-
-The two disagree often enough to matter, and the second stage is the one that
-decides. Neither ever runs against a document that came with its own source —
-that path is exact and does not involve this service at all.
-
-Only reached by documents with no arXiv source. Set ANTHROPIC_API_KEY to enable
-the second stage; without it the draft is returned as-is and marked unverified.
+UniMERNet transcribes; KaTeX and rendered stroke coverage check the result.
+With MATH_VISION_URL or Anthropic credentials, a vision model first checks the
+crop against the full page, then judges transcription and context separately.
+Without a vision model, the existing local corroboration policy still applies.
 """
 
 import argparse
@@ -33,13 +20,14 @@ from collections import OrderedDict
 
 import torch
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from PIL import Image
 
 from unimernet.common.config import Config
 import unimernet.tasks as tasks
 from unimernet.processors import load_processor
 from visual_verify import render_latex_png, verify_latex_image
+from page_verify import PageVerifier, nearby_rect, png_url, valid_rect
 
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -865,7 +853,8 @@ def policy() -> dict:
     this with each rejection and only asks again when it changes."""
     visual = visual_thresholds()
     return {
-        "revision": 2,
+        "revision": 3,
+        "pageVerification": "crop, syntax, transcription, context; one recrop and one correction",
         "confidence": MIN_CONFIDENCE,
         "localAgreement": LOCAL_AGREEMENT,
         "cropConsensus": CROP_CONSENSUS,
@@ -892,6 +881,11 @@ def visual_thresholds() -> dict:
 class OcrRequest(BaseModel):
     image: str
     contextImage: str | None = None
+    pageImage: str | None = None
+    cropRect: dict[str, float] | None = None
+    precedingText: str = Field(default="", max_length=2400)
+    followingText: str = Field(default="", max_length=2400)
+    cropAttempt: int = Field(default=0, ge=0, le=1)
     mimeType: str = "image/jpeg"
     # What the PDF's own text layer holds for this region: the author's
     # characters, flattened. Optional, and worth a great deal when present.
@@ -908,17 +902,27 @@ class OcrRequest(BaseModel):
     # report tool asks for.
     trace: bool = False
 
+    @model_validator(mode="after")
+    def validate_page_evidence(self):
+        if (self.pageImage is None) != (self.cropRect is None):
+            raise ValueError("pageImage and cropRect must be supplied together")
+        if self.cropRect is not None and not valid_rect(self.cropRect):
+            raise ValueError("cropRect must be a normalized page rectangle")
+        return self
+
 
 app = FastAPI(title="Reading Math OCR")
 recognizer: Recognizer | None = None
 verifier: LatexVerifier | None = None
+page_verifier: PageVerifier | None = None
 
 
 @app.on_event("startup")
 def load_model() -> None:
-    global recognizer, verifier
+    global recognizer, verifier, page_verifier
     recognizer = Recognizer()
     verifier = LatexVerifier()
+    page_verifier = PageVerifier(verifier.client, VERIFIER_MODEL)
 
 
 @app.get("/health")
@@ -927,6 +931,7 @@ def health() -> dict:
         "ready": recognizer is not None,
         "ocr": f"UniMERNet ({os.path.basename(CONFIG_PATH)})",
         "verifier": VERIFIER_MODEL if verifier and verifier.enabled else None,
+        "pageVerifier": page_verifier.model if page_verifier and page_verifier.enabled else None,
         "corroboration": f"page text layer, agreement >= {LOCAL_AGREEMENT}",
         "visualVerification": "rendered LaTeX, bidirectional stroke coverage",
         "scannedPages": "draft trusted" if TRUST_UNCHECKED_SCANS else "verifier or two-crop consensus only",
@@ -934,26 +939,29 @@ def health() -> dict:
     }
 
 
-@app.post("/v1/equation")
-def equation(body: OcrRequest) -> dict:
-    def decode_image(value: str) -> tuple[bytes, Image.Image]:
-        prefix = "base64,"
-        marker = value.find(prefix)
-        if marker < 0:
-            raise HTTPException(400, "image must be a base64 data URL")
-        try:
-            raw_value = base64.b64decode(value[marker + len(prefix) :], validate=True)
-        except ValueError as error:
-            raise HTTPException(400, "invalid base64 image") from error
-        if not raw_value or len(raw_value) > MAX_IMAGE_BYTES:
-            raise HTTPException(413, "image is empty or too large")
-        try:
-            parsed = Image.open(io.BytesIO(raw_value))
-            parsed.load()
-        except Exception as error:
-            raise HTTPException(400, "invalid image") from error
-        return raw_value, parsed
+def decode_image(value: str) -> tuple[bytes, Image.Image]:
+    prefix = "base64,"
+    marker = value.find(prefix)
+    if marker < 0:
+        raise HTTPException(400, "image must be a base64 data URL")
+    try:
+        raw_value = base64.b64decode(value[marker + len(prefix) :], validate=True)
+    except ValueError as error:
+        raise HTTPException(400, "invalid base64 image") from error
+    if not raw_value or len(raw_value) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "image is empty or too large")
+    try:
+        parsed = Image.open(io.BytesIO(raw_value))
+        if parsed.width * parsed.height > 16_000_000:
+            raise ValueError("image exceeds pixel budget")
+        parsed.load()
+    except Exception as error:
+        raise HTTPException(400, "invalid image") from error
+    return raw_value, parsed
 
+def recognize_candidates(body: OcrRequest, use_verifier: bool = True) -> dict:
+    # A page-aware judge replaces the older crop-only correction pass.
+    active_verifier = verifier if use_verifier else None
     raw, image = decode_image(body.image)
     if recognizer is None:
         raise HTTPException(503, "model is still loading")
@@ -968,7 +976,7 @@ def equation(body: OcrRequest) -> dict:
         pageTextIsOcr=body.pageTextIsOcr,
         trustedText=trusted_text,
         forceRecheck=body.forceRecheck,
-        verifier=VERIFIER_MODEL if verifier and verifier.enabled else None,
+        verifier=VERIFIER_MODEL if active_verifier and active_verifier.enabled else None,
     )
 
     # Both readings are needed whatever the first one says when a verifier will
@@ -979,7 +987,7 @@ def equation(body: OcrRequest) -> dict:
     context: Image.Image | None = None
     context_reading: str | None = None
     both_needed = bool(body.contextImage) and bool(
-        body.forceRecheck or (verifier and verifier.enabled) or not trusted_text
+        body.forceRecheck or (active_verifier and active_verifier.enabled) or not trusted_text
     )
     if both_needed and BATCH_READINGS:
         context_raw, context = decode_image(body.contextImage)
@@ -1034,7 +1042,7 @@ def equation(body: OcrRequest) -> dict:
     # The app always sends one, so the tight reading was never allowed to
     # settle anything and every equation paid for the second inference.
     settled = False
-    if not body.forceRecheck and not (verifier and verifier.enabled) and trusted_text:
+    if not body.forceRecheck and not (active_verifier and active_verifier.enabled) and trusted_text:
         settled_katex = katex_valid(first_draft)
         settled_agreement = page_agreement(first_draft, page_text) if settled_katex else 0.0
         settled_visual = (
@@ -1059,7 +1067,7 @@ def equation(body: OcrRequest) -> dict:
                 "the reader asked for a recheck"
                 if body.forceRecheck
                 else "a verifier is configured, so the wider crop is worth a second candidate"
-                if verifier and verifier.enabled
+                if active_verifier and active_verifier.enabled
                 else "no trusted text layer to settle against"
             ),
         )
@@ -1093,17 +1101,18 @@ def equation(body: OcrRequest) -> dict:
         )
     draft = drafts[0]
     checked = (
-        verifier.verify(
+        active_verifier.verify(
             verification_raw, body.mimeType, drafts, page_text if trusted_text else "", trace
         )
-        if verifier and verifier.enabled
+        if active_verifier and active_verifier.enabled
         else None
     )
-    if not (verifier and verifier.enabled):
+    if not (active_verifier and active_verifier.enabled):
         trace.step(
             "verifier-request",
             enabled=False,
-            reason="the service has no ANTHROPIC_API_KEY, so nothing looked at the picture",
+            reason="crop-only correction disabled; see page verification" if not use_verifier
+            else "no crop-only verifier is configured",
         )
 
     if checked:
@@ -1285,3 +1294,79 @@ def equation(body: OcrRequest) -> dict:
         "number": first_number,
         "trace": trace.json(),
     }
+
+
+@app.post("/v1/equation")
+def equation(body: OcrRequest) -> dict:
+    judge = page_verifier
+    if not judge or not judge.enabled:
+        return recognize_candidates(body)
+
+    checks = {"crop": None, "syntax": None, "transcription": None, "context": "unknown"}
+    history = []
+    result = {"latex": "", "draft": "", "verified": False, "confidence": 0, "number": None}
+
+    def finish(action, reason, **extra):
+        return {**result, "verification": {"checks": checks, "action": action,
+                "reason": reason, "model": judge.model, "cropRect": body.cropRect,
+                "cropAttempt": body.cropAttempt, "attempts": history}, **extra}
+
+    if not body.pageImage or not body.cropRect:
+        return finish("review", "Full page and crop coordinates are needed for verification.")
+    # Validate supplied images even when the external model would accept URLs.
+    # Only decoded, bounded data images leave this process.
+    _, page = decode_image(body.pageImage)
+    _, crop_image = decode_image(body.image)
+    def image_url(image):
+        output = io.BytesIO()
+        image.convert("RGB").save(output, format="JPEG", quality=90)
+        return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+    images = [("Full PDF page", image_url(page)), ("Proposed equation crop", image_url(crop_image))]
+    evidence = {"cropRect": body.cropRect, "regionText": (body.pageText or "")[:2400],
+                "textIsOcr": body.pageTextIsOcr, "precedingText": body.precedingText,
+                "followingText": body.followingText}
+    crop = judge.ask("crop", images, evidence)
+    history.append({"stage": "crop", "decision": crop})
+    if crop is None:
+        return finish("retry", "The crop verifier was unavailable or returned an invalid decision.")
+    checks["crop"] = crop
+    crop_ok = crop["complete"] and not crop["extraContent"] and not crop["wrongEquation"] and crop["confidence"] >= MIN_CONFIDENCE
+    if not crop_ok:
+        rect = nearby_rect(crop.get("suggestedRect"), body.cropRect) if body.cropAttempt == 0 else None
+        return finish("recrop" if rect else "review", crop["reason"], retryRect=rect)
+
+    result = recognize_candidates(body, use_verifier=False)
+    # The local recognizer's corroboration cannot bypass an explicit VLM failure.
+    result["verified"] = False
+    result["confidence"] = 0
+    candidate = result["latex"]
+    original_draft = result["draft"]
+    for attempt in range(2):
+        syntax = bool(candidate) and katex_valid(candidate) and not has_context_prose(candidate)
+        checks["syntax"] = syntax
+        rendered = render_latex_png(candidate) if syntax else None
+        comparison_images = images + ([("Rendered candidate LaTeX", png_url(rendered))] if rendered else [])
+        decision = judge.ask("transcription", comparison_images, {**evidence, "latex": candidate,
+                             "syntaxValid": syntax, "renderAvailable": rendered is not None})
+        history.append({"stage": "transcription", "latex": candidate, "decision": decision})
+        if decision is None:
+            return finish("retry", "The transcription verifier was unavailable or returned an invalid decision.")
+        checks["transcription"] = decision
+        checks["context"] = decision["context"]
+        # A contextual objection never changes the printed equation.
+        if decision["context"] == "inconsistent":
+            return finish("review", decision["reason"])
+        if syntax and decision["matchesImage"] and decision["confidence"] >= MIN_CONFIDENCE:
+            visual = verify_latex_image(crop_image, candidate, result["number"])
+            result["visual"] = visual.json()
+            if rendered and visual.accepted:
+                result.update(latex=candidate, draft=original_draft, verified=True,
+                              confidence=decision["confidence"], corrected=candidate != original_draft)
+                return finish("accept", decision["reason"])
+        correction = decision.get("correctedLatex")
+        if attempt == 0 and correction and correction != candidate and (not syntax or not decision["matchesImage"]):
+            candidate, _ = separate_equation_number(repair_latex(correction))
+            continue
+        return finish("review", decision["reason"] or "The transcription could not be verified.")
+    return finish("review", "The correction budget was exhausted.")

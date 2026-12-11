@@ -7,7 +7,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { getDb } from '../src/db';
 import { LibraryProvider } from '../src/library/LibraryProvider';
 import { PdfEngineProvider } from '../src/pdf/PdfEngine';
-import { themes, useTheme } from '../src/theme';
+import { themes, ThemeProvider, useTheme } from '../src/theme';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -20,11 +20,13 @@ export default function RootLayout() {
 
   return (
     <SafeAreaProvider>
-      <PdfEngineProvider>
-        <LibraryProvider>
-          <Navigator />
-        </LibraryProvider>
-      </PdfEngineProvider>
+      <ThemeProvider>
+        <PdfEngineProvider>
+          <LibraryProvider>
+            <Navigator />
+          </LibraryProvider>
+        </PdfEngineProvider>
+      </ThemeProvider>
     </SafeAreaProvider>
   );
 }

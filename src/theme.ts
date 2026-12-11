@@ -1,10 +1,17 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Platform, useColorScheme } from 'react-native';
 
+import { getMeta, setMeta } from './db';
+
 /**
- * One warm paper palette, one ink, one accent. Nothing else.
- * Everything in the app reads from here so light and dark stay in step.
+ * Warm paper palettes, one ink, one accent. Everything in the app reads from
+ * here so light, sepia, and dark stay in step — including paper-matched PDF
+ * equation crops.
  */
+export type AppearanceMode = 'system' | 'light' | 'sepia' | 'dark';
+
 export type Theme = {
+  id: 'light' | 'sepia' | 'dark';
   dark: boolean;
   paper: string; // page background
   raised: string; // cards
@@ -18,6 +25,7 @@ export type Theme = {
 };
 
 const light: Theme = {
+  id: 'light',
   dark: false,
   paper: '#FBF9F5',
   raised: '#FFFFFF',
@@ -30,7 +38,22 @@ const light: Theme = {
   scrim: 'rgba(26, 23, 20, 0.35)',
 };
 
+const sepia: Theme = {
+  id: 'sepia',
+  dark: false,
+  paper: '#F4ECD8',
+  raised: '#FBF5E6',
+  ink: '#2A2319',
+  inkSoft: '#5A4F3E',
+  inkFaint: '#948670',
+  line: '#DFD2B8',
+  accent: '#A3572B',
+  accentSoft: 'rgba(163, 87, 43, 0.15)',
+  scrim: 'rgba(34, 26, 18, 0.40)',
+};
+
 const dark: Theme = {
+  id: 'dark',
   dark: true,
   paper: '#131210',
   raised: '#1D1B18',
@@ -43,11 +66,82 @@ const dark: Theme = {
   scrim: 'rgba(0, 0, 0, 0.55)',
 };
 
-export function useTheme(): Theme {
-  return useColorScheme() === 'dark' ? dark : light;
+export const themes = { light, sepia, dark };
+
+type PreferencesApi = {
+  appearance: AppearanceMode;
+  setAppearance(mode: AppearanceMode): void;
+  keepAwake: boolean;
+  setKeepAwake(enabled: boolean): void;
+  theme: Theme;
+};
+
+const PreferencesContext = createContext<PreferencesApi | null>(null);
+
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const system = useColorScheme();
+  const [appearance, setAppearanceState] = useState<AppearanceMode>('system');
+  const [keepAwake, setKeepAwakeState] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [savedMode, savedAwake] = await Promise.all([
+        getMeta('appearance').catch(() => null),
+        getMeta('keep_awake').catch(() => null),
+      ]);
+      if (cancelled) return;
+      if (savedMode === 'system' || savedMode === 'light' || savedMode === 'sepia' || savedMode === 'dark') {
+        setAppearanceState(savedMode);
+      }
+      if (savedAwake === '0' || savedAwake === 'false') {
+        setKeepAwakeState(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setAppearance = useCallback((mode: AppearanceMode) => {
+    setAppearanceState(mode);
+    setMeta('appearance', mode).catch(() => undefined);
+  }, []);
+
+  const setKeepAwake = useCallback((enabled: boolean) => {
+    setKeepAwakeState(enabled);
+    setMeta('keep_awake', enabled ? '1' : '0').catch(() => undefined);
+  }, []);
+
+  const theme = useMemo<Theme>(() => {
+    if (appearance === 'dark') return dark;
+    if (appearance === 'sepia') return sepia;
+    if (appearance === 'light') return light;
+    return system === 'dark' ? dark : light;
+  }, [appearance, system]);
+
+  const value = useMemo<PreferencesApi>(
+    () => ({ appearance, setAppearance, keepAwake, setKeepAwake, theme }),
+    [appearance, keepAwake, setAppearance, setKeepAwake, theme]
+  );
+
+  return React.createElement(PreferencesContext.Provider, { value }, children);
 }
 
-export const themes = { light, dark };
+export function useTheme(): Theme {
+  const ctx = useContext(PreferencesContext);
+  const system = useColorScheme();
+  if (ctx) return ctx.theme;
+  return system === 'dark' ? dark : light;
+}
+
+export function usePreferences(): PreferencesApi {
+  const ctx = useContext(PreferencesContext);
+  if (!ctx) {
+    throw new Error('usePreferences must be used inside ThemeProvider');
+  }
+  return ctx;
+}
 
 /** Serif for prose, system sans for chrome. */
 export const fonts = {

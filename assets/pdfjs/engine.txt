@@ -161,8 +161,11 @@
   // LaTeX names its typewriter faces CMTT10, LMTT10, SFTT1000, TXTT … so match
   // that family shape as well as the obvious desktop-font names.
   var MONO_FONT = /(Courier|Mono(?!type)|Consol|Menlo|Inconsolata|TypeWriter|NimbusMon|(?:CM|LM|SF|TX|PX|QCR|QPL|EC|TC)TT\d*)/i;
-  var BOLD_FONT = /(bold|[-_]bd\b|black|heavy|semib|demi|medi(um)?$)/i;
-  var ITALIC_FONT = /(italic|oblique|[-_]it\b|[-_]ti\b)/i;
+  // TeX's own faces say nothing as plain as "Bold": Computer Modern bold is
+  // CMBX10, cm-super's is SFBX1000, and they set the section heads of most of
+  // the physics literature. Without them a LaTeX paper had no weight signal.
+  var BOLD_FONT = /(bold|[-_]bd\b|black|heavy|semib|demi|medi(um)?$|(?:^|\+)(?:CMBX|CMB\d|CMSSBX|SFBX|SFBI|SFSX|ECBX|ECBI|ECSX|TCBX))/i;
+  var ITALIC_FONT = /(italic|oblique|[-_]it\b|[-_]ti\b|(?:^|\+)(?:CMTI|CMBXTI|CMSSI|CMSL|SFTI|SFSI|SFBI|SFSL|ECTI|ECBI|ECSI|ECSL))/i;
 
   var LIST_START = /^\s*(?:[•▪◦·⁃–—-]\s+|\(?\d{1,2}[.)]\s+|\(?[a-z][.)]\s+|[ivxIVX]{1,4}[.)]\s+)/;
   var CAPTION_START = /^(fig(?:ure)?|table|chart|exhibit|scheme|plate|listing|algorithm)\s*\.?\s*(\d|[IVX]+)/i;
@@ -361,6 +364,7 @@
       var mathChars = 0, monoChars = 0, totalChars = 0;
       var lineRuns = [];
       var bold = 0, italic = 0, plain = 0;
+      var endsBold = false;
 
       // The line's own baseline and body size, so raised or dropped runs can be
       // told apart from the text they belong to.
@@ -483,6 +487,7 @@
         if (MONO_FONT.test(f)) monoChars += it2.s.length;
         if (BOLD_FONT.test(f)) bold += it2.s.length;
         else plain += it2.s.length;
+        if (/\S/.test(it2.s)) endsBold = BOLD_FONT.test(f);
         if (ITALIC_FONT.test(f)) italic += it2.s.length;
       }
 
@@ -558,6 +563,7 @@
         x0: x0, x1: x1, top: top, bottom: bottom, y: L.y,
         size: weightedMode(sizes),
         bold: totalChars > 0 && bold / totalChars > 0.6,
+        endsBold: endsBold,
         italic: totalChars > 0 && italic / totalChars > 0.6,
         math: totalChars > 0 && mathChars / totalChars > 0.28,
         mono: totalChars > 0 && monoChars / totalChars > 0.6,
@@ -674,10 +680,52 @@
     return bands;
   }
 
-  function stripFurniture(pages, heads, folios) {
+  /**
+   * The height at which this document sets its running heads.
+   *
+   * A fixed margin band misses them: a lecture set on A4 with generous margins
+   * puts "BUSSTEPP LECTURES ON SUPERSYMMETRY 3" 12% down the page, and every
+   * one became a heading. Counting repeated text misses them too, when the
+   * head names the current section and the section is two pages long. What
+   * they share is a place — the first line of page after page, at one height —
+   * and a size: set smaller than the text. The size is what separates them
+   * from the first line of the body, which also starts every page at one
+   * height.
+   */
+  function findHeadBand(pages) {
+    var sizes = [];
+    for (var i = 0; i < pages.length; i++)
+      for (var j = 0; j < pages[i].lines.length; j++)
+        sizes.push([pages[i].lines[j].size, pages[i].lines[j].text.length]);
+    var body = weightedMode(sizes);
+    var votes = {};
+    var withLines = 0;
+    for (i = 0; i < pages.length; i++) {
+      var ls = pages[i].lines;
+      if (!ls.length) continue;
+      withLines++;
+      var first = ls[0];
+      for (j = 1; j < ls.length; j++) if (ls[j].top < first.top) first = ls[j];
+      if (first.size > body * 0.95 || first.text.length > 130 || first.top > pages[i].height * 0.2) continue;
+      var key = Math.round(first.top / 2);
+      votes[key] = (votes[key] || 0) + 1;
+    }
+    var best = null, bestN = 0;
+    for (var k in votes) if (votes[k] > bestN) { bestN = votes[k]; best = Number(k) * 2; }
+    if (best == null || bestN < Math.max(3, withLines * 0.3)) return null;
+    return { top: best, size: body };
+  }
+
+  function stripFurniture(pages, heads, folios, headBand) {
     for (var i = 0; i < pages.length; i++) {
       var pg = pages[i];
+      var topmost = Infinity;
+      for (var t = 0; t < pg.lines.length; t++) topmost = Math.min(topmost, pg.lines[t].top);
       pg.lines = pg.lines.filter(function (L) {
+        if (
+          headBand && Math.abs(L.top - headBand.top) <= 2.5 && L.top <= topmost + 2.5 &&
+          L.size <= headBand.size * 0.95 && L.text.length <= 130
+        ) return false;
         var centre = (L.top + L.bottom) / 2;
         for (var f = 0; f < folios.length; f++) {
           if (Math.abs(centre - folios[f].centre) <= 6 && PAGE_NUMBER_ONLY.test(L.text)) return false;
@@ -882,6 +930,10 @@
     var all = pg.draws || [];
     for (var i = 0; i < all.length; i++) {
       var d = all[i];
+      // A path can reach far off the page (a clipping rectangle drawn huge);
+      // only the part on the page is ink anyone sees.
+      d = { x0: Math.max(0, d.x0), y0: Math.max(0, d.y0), x1: Math.min(pg.width, d.x1), y1: Math.min(pg.height, d.y1) };
+      if (d.x1 < d.x0 || d.y1 < d.y0) continue;  // wholly off the page; an axis line has zero width
       if (d.x1 - d.x0 <= 0.2 && d.y1 - d.y0 <= 0.2) continue;  // a dot, or a degenerate path
       if (isRule(d, pg)) continue;
       draws.push({ x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1 });
@@ -913,6 +965,29 @@
           var A = groups[i], B = groups[j];
           if (A.x0 < B.x1 + near && A.x1 > B.x0 - near && A.y0 < B.y1 + near && A.y1 > B.y0 - near) {
             swallow(A, B); A.n += B.n;
+            groups.splice(j, 1);
+            merged = true;
+            j--;
+          }
+        }
+      }
+    }
+
+    // Panels set side by side are one figure: a row of plots with the gap
+    // between them wider than a line, sharing one caption and often one row
+    // of labels welded across them.
+    var panelGap = pg.width * 0.06;
+    merged = true;
+    while (merged) {
+      merged = false;
+      for (i = 0; i < groups.length; i++) {
+        for (j = i + 1; j < groups.length; j++) {
+          var P = groups[i], Q = groups[j];
+          var overlapY = Math.min(P.y1, Q.y1) - Math.max(P.y0, Q.y0);
+          var gapX = Math.max(P.x0, Q.x0) - Math.min(P.x1, Q.x1);
+          var shorter = Math.min(P.y1 - P.y0, Q.y1 - Q.y0);
+          if (gapX < panelGap && shorter > 0 && overlapY > shorter * 0.6 && P.n >= 10 && Q.n >= 10) {
+            swallow(P, Q); P.n += Q.n;
             groups.splice(j, 1);
             merged = true;
             j--;
@@ -998,6 +1073,155 @@
     return false;
   }
 
+  /**
+   * Text a picture is annotated with: a tick label, a legend entry, a node
+   * name — short and wordless, or a row of them welded onto one baseline
+   * ("0.4 T Φ = 1.25Φc W 0.1 0.5 0.2 0.3"), or the "(a) Carnot engine
+   * (b) Otto engine" row under a set of panels. Not a sentence.
+   */
+  function figureLabel(text) {
+    var t = String(text || '');
+    var words = realWords(t);
+    if (words <= 2 && t.length <= 60) return true;
+    // An axis: "log |T − Tcrit| −8 −7 −6 log |T − Tcrit| −13 −12 −11". Its
+    // titles have letters, but most of what it says is numbers.
+    if (axisRow(t)) return true;
+    // A legend entry: "Solar dark radiation". Prose fills a line.
+    if (words <= 4 && t.length <= 32 && !/[.!?]\s*$/.test(t)) return true;
+    var letters = (t.match(/[A-Za-zÀ-ɏ]/g) || []).length;
+    if (words <= 2 && letters / Math.max(1, t.length) < 0.4) return true;
+    return /^\s*\([a-h]\)\s/.test(t) && /\s\([b-h]\)\s/.test(t) && t.length <= 110 && !SENTENCE_END.test(t);
+  }
+
+  /** Take in label-shaped lines that sit against the frame. */
+  function widenToLabels(pg, drawn, claimed, bodySize) {
+    var f = { x0: drawn.x0, y0: drawn.y0, x1: drawn.x1, y1: drawn.y1 };
+    var reach = Math.max(bodySize || 10, 8) * 1.3;
+    for (var pass = 0; pass < 2; pass++) {
+      for (var z = 0; z < pg.lines.length; z++) {
+        var edge = pg.lines[z];
+        if (claimed.indexOf(edge) >= 0 || !outsideLabel(edge) || CAPTION_START.test(edge.text)) continue;
+        var overX = Math.min(f.x1, edge.x1) - Math.max(f.x0, edge.x0);
+        var overY = Math.min(f.y1, edge.bottom) - Math.max(f.y0, edge.top);
+        var gapY = Math.max(edge.top - f.y1, f.y0 - edge.bottom);
+        var gapX = Math.max(edge.x0 - f.x1, f.x0 - edge.x1);
+        if (!((overX > 0 && gapY <= reach) || (overY > 0 && gapX <= reach))) continue;
+        claimed.push(edge);
+        f.x0 = Math.min(f.x0, edge.x0); f.x1 = Math.max(f.x1, edge.x1);
+        f.y0 = Math.min(f.y0, edge.top); f.y1 = Math.max(f.y1, edge.bottom);
+      }
+    }
+    return { frame: f, claimed: claimed };
+  }
+
+  /**
+   * Where a figure sits in the reading order — after the last line of the
+   * band that ends above it — or null when prose runs through it. A figure
+   * with a paragraph inside it is a paragraph set over a background, or a
+   * mis-grouped cluster, and blowing it up loses the text.
+   */
+  function placeFigure(bands, framed) {
+    var f = { x0: framed.frame.x0, y0: framed.frame.y0, x1: framed.frame.x1, y1: framed.frame.y1 };
+    var claimed = framed.claimed;
+    var band = -1, after = -1;
+    for (var b = 0; b < bands.length; b++) {
+      var ls = bands[b].lines;
+      for (var i = 0; i < ls.length; i++) {
+        var L = ls[i];
+        var inside = (L.top + L.bottom) / 2 > f.y0 && (L.top + L.bottom) / 2 < f.y1 &&
+          Math.min(f.x1, L.x1) - Math.max(f.x0, L.x0) > 1;
+        if (inside && claimed.indexOf(L) < 0) {
+          // The caption is where the picture stops, not text through it.
+          if (CAPTION_START.test(L.text)) {
+            var clear = Math.max(2, L.size * 0.5);
+            if ((L.top + L.bottom) / 2 > (f.y0 + f.y1) / 2) f.y1 = Math.min(f.y1, L.top - clear);
+            else f.y0 = Math.max(f.y0, L.bottom + clear);
+            continue;
+          }
+          // A tick label just outside the axes overlaps the frame without its
+          // centre being inside it. It is still the plot's: every plot with
+          // its numbers set left of the axes was thrown away over its own "1.0".
+          if (outsideLabel(L)) {
+            claimed.push(L);
+            f.x0 = Math.min(f.x0, L.x0); f.x1 = Math.max(f.x1, L.x1);
+            f.y0 = Math.min(f.y0, L.top); f.y1 = Math.max(f.y1, L.bottom);
+            continue;
+          }
+          return null;
+        }
+        if (L.bottom <= f.y0) { band = b; after = i; }
+      }
+    }
+    if (band < 0) { band = 0; after = -1; }
+    // A caption can cut the frame short of lines it took in: the drawing
+    // reached on to the fraction bars of the equation under the caption.
+    // Rows of that equation go back to the text; a stray tick label from a
+    // panel beyond the caption is still not prose, and stays out of it.
+    claimed = claimed.filter(function (c) {
+      var cy = (c.top + c.bottom) / 2;
+      if (cy >= f.y0 - 1 && cy <= f.y1 + 1) return true;
+      return !(c.math && c.text.replace(/\s/g, '').length > 6 && !axisRow(c.text));
+    });
+    return { frame: f, claimed: claimed, band: band, after: after };
+  }
+
+  function axisRow(t) {
+    var tokens = String(t || '').split(/\s+/).filter(Boolean);
+    var numbers = tokens.filter(function (k) { return /^[−\-+]?\d*[.,]?\d+%?$|^10[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+$/.test(k); }).length;
+    return tokens.length >= 4 && numbers / tokens.length >= 0.4 && !/[.!?]\s*$/.test(t);
+  }
+
+  /**
+   * A label met outside the drawing, beside or overlapping its frame. Inside,
+   * "θ = 1/2" is the plot's own; outside, a line of mathematics is far more
+   * likely the display equation set under the figure — "X₂ = … (4.55)" — and
+   * swallowing it into the picture loses it.
+   */
+  /**
+   * A label within the drawing's own frame. Not a numbered display set beside
+   * a small diagram, and not the heading that happens to follow it —
+   * "3.1.3 Critical points" is two words, like a legend.
+   */
+  function insideLabel(L) {
+    if (!figureLabel(L.text)) return false;
+    if (/\(\d{1,3}(?:\.\d{1,3})?[a-z]?\)\s*$/.test(L.text)) return false;
+    return !(NUMBERED_HEAD.test(L.text) && realWords(L.text) >= 1);
+  }
+
+  function outsideLabel(L) {
+    if (!insideLabel(L)) return false;
+    // Inside, bold words are a Mathematica plot naming its curves; outside,
+    // they are far more often an unnumbered heading.
+    if (L.bold && realWords(L.text) >= 1) return false;
+    return !(L.math && L.text.replace(/\s/g, '').length > 12 && !axisRow(L.text));
+  }
+
+  /** The vertical extent of a caption set inside a drawing group, or null. */
+  function captionThrough(pg, G, bodySize) {
+    var size = Math.max(bodySize || 10, 8);
+    for (var z = 0; z < pg.lines.length; z++) {
+      var c = pg.lines[z];
+      if (!CAPTION_START.test(c.text)) continue;
+      var cy = (c.top + c.bottom) / 2;
+      if (cy <= G.y0 + size * 2 || cy >= G.y1 - size * 2) continue;
+      if (Math.min(G.x1, c.x1) - Math.max(G.x0, c.x0) <= 0) continue;
+      // The caption runs on below its first line.
+      var top = c.top, bottom = c.bottom, grown = true;
+      while (grown) {
+        grown = false;
+        for (var k = 0; k < pg.lines.length; k++) {
+          var n = pg.lines[k];
+          if (n.top <= bottom || n.top - bottom > n.size * 0.9) continue;
+          if (Math.min(c.x1, n.x1) - Math.max(c.x0, n.x0) <= 0 || n.text.length < 20) continue;
+          bottom = n.bottom;
+          grown = true;
+        }
+      }
+      return { top: top, bottom: bottom };
+    }
+    return null;
+  }
+
   function findFigureRegions(pg, bodySize) {
     var bands = pg.bands || [];
     // A page-sized image means the page *is* a picture, so clustering its ink
@@ -1010,6 +1234,16 @@
     var regions = [];
     for (var g = 0; g < groups.length; g++) {
       var G = groups[g];
+      // Two figures stacked, each over its own caption, cluster into one
+      // drawing. A caption running through it is where one ends and the next
+      // begins: split there, and the caption's own lines stay between them.
+      var cut = captionThrough(pg, G, bodySize);
+      if (cut && groups.length < 40) {
+        groups.push({ x0: G.x0, y0: G.y0, x1: G.x1, y1: cut.top - 1, n: G.n });
+        groups.push({ x0: G.x0, y0: cut.bottom + 1, x1: G.x1, y1: G.y1, n: G.n });
+        continue;
+      }
+      if (G.y1 - G.y0 < Math.max(bodySize * 2.2, pg.height * 0.03)) continue;
       var pad = Math.max(2, bodySize * 0.35);
       var x0 = G.x0 - pad, x1 = G.x1 + pad, y0 = G.y0 - pad, y1 = G.y1 + pad;
 
@@ -1022,32 +1256,35 @@
         var line = pg.lines[z];
         var cx = (line.x0 + line.x1) / 2, cy = (line.top + line.bottom) / 2;
         if (cx < x0 || cx > x1 || cy < y0 || cy > y1) continue;
-        if (realWords(line.text) > 2 || line.text.length > 60) continue;
+        if (!insideLabel(line)) continue;
         claimed.push(line);
       }
       for (z = 0; z < claimed.length; z++) {
         x0 = Math.min(x0, claimed[z].x0); x1 = Math.max(x1, claimed[z].x1);
         y0 = Math.min(y0, claimed[z].top); y1 = Math.max(y1, claimed[z].bottom);
       }
-
-      // Where does it sit in the reading order? After the last line of the band
-      // that ends above it. A figure with prose still running through it is not
-      // a figure — that is a paragraph set over a background, or a mis-grouped
-      // cluster, and blowing it up loses the text.
-      var band = -1, after = -1, spoiled = false;
-      for (var b = 0; b < bands.length; b++) {
-        var ls = bands[b].lines;
-        for (var i = 0; i < ls.length; i++) {
-          var L = ls[i];
-          var inside = (L.top + L.bottom) / 2 > y0 && (L.top + L.bottom) / 2 < y1 &&
-            Math.min(x1, L.x1) - Math.max(x0, L.x0) > 1;
-          if (inside && claimed.indexOf(L) < 0) { spoiled = true; break; }
-          if (L.bottom <= y0) { band = b; after = i; }
-        }
-        if (spoiled) break;
-      }
-      if (spoiled) continue;
-      if (band < 0) { band = 0; after = -1; }
+      // The numbers under the x axis and the axis titles sit just outside the
+      // drawn frame, touching nothing in it. Left out they are cut off the
+      // picture and turn up in the prose as a row of digits. Widening to them
+      // must not cost the figure, though: if the wider frame reaches prose,
+      // the frame as drawn is used.
+      var drawn = { x0: x0, y0: y0, x1: x1, y1: y1 };
+      var placed =
+        placeFigure(bands, widenToLabels(pg, drawn, claimed.slice(), bodySize)) ||
+        placeFigure(bands, { frame: drawn, claimed: claimed.slice() });
+      if (!placed) continue;
+      // Drawn brackets and fraction bars cluster like a picture, and the
+      // formula's own rows pass for labels. A sparse drawing — a formula
+      // draws ten pieces, a plot fifty to two hundred — holding a real line of
+      // mathematics is that formula, not a figure.
+      // Its numerator and denominator rows carry no relation at all.
+      var formula = G.n < 20 && placed.claimed.some(function (c) {
+        return c.math && c.text.replace(/\s/g, '').length > 12 && !axisRow(c.text);
+      });
+      if (formula) continue;
+      claimed = placed.claimed;
+      x0 = placed.frame.x0; y0 = placed.frame.y0; x1 = placed.frame.x1; y1 = placed.frame.y1;
+      var band = placed.band, after = placed.after;
 
       regions.push({
         after: after,
@@ -1219,7 +1456,23 @@
 
   var NUMBERED_HEAD = /^\s*(?:(?:chapter|section|part|appendix)\s+)?(?:\d{1,2}(?:\.\d{1,2}){0,3}|[IVXLC]{1,6})[.)]?\s+\S/i;
 
+  /**
+   * How deep a heading sits. Its number says so more reliably than its size,
+   * which varies from class to class: "2.1" is a subsection whatever face it
+   * is set in, and Roman numerals number sections.
+   */
   function headingLevel(L, bodySize, outlineTitles) {
+    var level = headingShape(L, bodySize, outlineTitles);
+    if (!level || level === 'h1' && L.size / bodySize >= 1.55) return level;
+    var n = L.text.match(/^\s*(?:(\d{1,2}(?:\.\d{1,2}){0,3})|([IVXLC]{1,6})|([A-Z]))[.)]?\s+[A-Za-z]/);
+    if (!n) return level;
+    if (n[1]) return ['h1', 'h2', 'h3', 'h3'][n[1].split('.').length - 1];
+    // A lettered head stays at h3: on page one "A. Einstein" has exactly the
+    // shape of "A. Hamiltonian", and front matter is only demoted from h3.
+    return n[2] ? 'h1' : level;
+  }
+
+  function headingShape(L, bodySize, outlineTitles) {
     var t = L.text;
     var len = t.length;
     if (len > 190) return null;
@@ -1240,11 +1493,30 @@
       letterCount / len > 0.6 &&
       !/[=+×÷∑∏∫√±≤≥≠()\[\]]/.test(t);
 
+    // A contents line is a heading's name followed by its page: "3.1.1 d = 4:
+    // Swallowtail criticality 9", or one with dot leaders. Set in the heads'
+    // own bold, it would otherwise read as the heading it lists.
+    if (/(?:\.\s*){3,}\d{1,4}\s*$/.test(t) || (looksNumbered && /[A-Za-z)]\s+\d{1,4}\s*$/.test(t))) return null;
+    // Not a heading, whatever its face: a bare number (a contents page's
+    // folios), a bullet, or an enumeration — "1) the expectation values …"
+    // is the second line of an italic theorem, and "(i) If β₁ …" a case.
+    if ((t.match(/[A-Za-zÀ-ɏ]/g) || []).length < 3) return null;
+    if (/^\s*(?:[•▪◦·⁃]|\(?[0-9ivxIVXa-z]{1,4}\))/.test(t)) return null;
+
     if (ratio >= 1.55 && len < 150) return 'h1';
     if (ratio >= 1.26 && len < 150) return 'h2';
     if (ratio >= 1.12 && len < 130 && !endsLikeProse) return 'h3';
+    // "Extended bulk thermodynamics. The thermody-": a head run into its
+    // paragraph, as letters journals set them. Mostly bold, but the line runs
+    // on in the text face after the period, so it is the paragraph's first line.
+    var runIn = L.bold && !L.endsBold && /[.:]\s+\S/.test(t);
+    if (runIn) return null;
     if (L.bold && ratio >= 0.98 && len < 95 && !endsLikeProse) return 'h3';
     if (looksNumbered && (L.bold || ratio >= 1.05 || caps)) return 'h2';
+    // revtex sets "A. Hamiltonian" in bold a point below the text, and IOP
+    // sets "2.1. Surface gravity for …" in italic at text size.
+    if (L.bold && ratio >= 0.85 && len < 95 && !endsLikeProse && /^\s*[A-Z]\.\s+\S/.test(t)) return 'h3';
+    if (L.italic && /^\s*\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+[A-Z]/.test(t) && ratio >= 0.95 && len < 110 && !endsLikeProse) return 'h3';
     if (caps && !endsLikeProse && !/^\d+$/.test(t)) return 'h3';
     return null;
   }
@@ -1281,7 +1553,7 @@
 
     var aspectOfPage = makeAspectOfPage(pages);
     var heads = findRunningHeads(pages);
-    stripFurniture(pages, heads, findFolioBands(pages));
+    stripFurniture(pages, heads, findFolioBands(pages), findHeadBand(pages));
     markInlineMath(pages);
 
     var outlineTitles = {};
@@ -1820,13 +2092,163 @@
       }
     }
 
+    // One formula, several pictures. A display set across both columns of a
+    // two-column paper (revtex's `widetext`) is cut at the gutter and between
+    // its rows like any other line, and comes out as a left half, a right half
+    // and rows whose frames overlap — seven requests to the recogniser, each
+    // for part of a formula, on one page of one paper. Frames that cover the
+    // same ink are the same display: join them into the frame round all of it.
+    // Rows are framed generously, though, so the frames of two consecutive
+    // displays can overlap too. Each printing its own number is what says
+    // they are two: "(26)" and "(27)" never join.
+    var EQ_NUMBER = /\(\d{1,3}(?:\.\d{1,3})?[a-z]?\)/;
+    var overlapShare = function (a, b) {
+      var w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      var h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (w <= 0 || h <= 0) return 0;
+      return (w * h) / Math.max(1e-6, Math.min(a.w * a.h, b.w * b.h));
+    };
+    var joined = [];
+    var openMath = []; // display blocks on the current page, still joinable
+    for (i = 0; i < blocks.length; i++) {
+      var Bm = blocks[i];
+      if (Bm.t !== 'math' || !Bm.r || Bm.runs) { joined.push(Bm); continue; }
+      openMath = openMath.filter(function (m) { return m.p === Bm.p; });
+      var into = null;
+      for (var om = 0; om < openMath.length && !into; om++) {
+        var cand = openMath[om];
+        if (EQ_NUMBER.test(cand.raw || '') && EQ_NUMBER.test(Bm.raw || '')) continue;
+        // Against the frames as they were found, not their growing union,
+        // which would reach further with every piece it took in.
+        var pieces0 = cand.parts || [{ r: cand.r }];
+        for (var pc = 0; pc < pieces0.length && !into; pc++) {
+          if (overlapShare(pieces0[pc].r, Bm.r) > 0.4) into = cand;
+        }
+      }
+      // A row with no relation and no number of its own, directly under or
+      // over a display and within its width, is that display's denominator
+      // or limits: "1 + √(1 + kr²)" beneath "a(t, r) = … , (110)".
+      if (!into && openMath.length) {
+        var prevM = joined[joined.length - 1];
+        if (prevM && prevM.t === 'math' && prevM.r && prevM.p === Bm.p && !prevM.runs) {
+          var rp = prevM.r, rq = Bm.r;
+          var gapY = Math.max(rq.y - (rp.y + rp.h), rp.y - (rq.y + rq.h));
+          var inside = rq.x >= rp.x - 0.02 && rq.x + rq.w <= rp.x + rp.w + 0.02;
+          var bare = !/[=<>≤≥≈≡∼→]/.test(Bm.raw || '') && !EQ_NUMBER.test(Bm.raw || '') && (Bm.raw || '').length < 60;
+          if (gapY < 0.006 && inside && bare) into = prevM;
+        }
+      }
+      if (!into) { joined.push(Bm); openMath.push(Bm); continue; }
+      var ra = into.r, rb = Bm.r;
+      var x0 = Math.min(ra.x, rb.x), y0 = Math.min(ra.y, rb.y);
+      var x1 = Math.max(ra.x + ra.w, rb.x + rb.w), y1 = Math.max(ra.y + ra.h, rb.y + rb.h);
+      // Read top to bottom, then left to right, as the joined picture does.
+      var parts = (into.parts || [{ r: ra, raw: into.raw || '', rows: into.rows || 1 }])
+        .concat([{ r: rb, raw: Bm.raw || '', rows: Bm.rows || 1 }]);
+      parts.sort(function (p1, p2) { return Math.abs(p1.r.y - p2.r.y) > 0.004 ? p1.r.y - p2.r.y : p1.r.x - p2.r.x; });
+      var pageAspect = into.a && ra.w ? (into.a * ra.h) / ra.w : 1;
+      into.parts = parts;
+      into.r = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+      // The extractor sometimes framed the same display twice, once as a
+      // prefix of the other ("ż = …" and "ż = …, z̈ = …"). Its characters are
+      // what recognition is checked against, so a piece already contained in
+      // another is not counted a second time.
+      var squash = function (t) { return String(t || '').replace(/\s+/g, ''); };
+      var distinct = parts.filter(function (p0, n0) {
+        var mine = squash(p0.raw);
+        if (!mine) return false;
+        return !parts.some(function (p1, n1) {
+          var theirs = squash(p1.raw);
+          return n1 !== n0 && theirs.indexOf(mine) >= 0 && (theirs.length > mine.length || n1 < n0);
+        });
+      });
+      into.raw = cleanText(distinct.map(function (p0) { return p0.raw; }).join(' ')).slice(0, 400);
+      into.rows = distinct.reduce(function (n0, p0) { return n0 + p0.rows; }, 0) || 1;
+      into.a = ((x1 - x0) / Math.max(0.001, y1 - y0)) * pageAspect;
+    }
+    for (i = 0; i < joined.length; i++) if (joined[i].parts) delete joined[i].parts;
+    blocks = joined;
+
     // Where do the references start?
     var referencesAt = -1;
-    for (i = Math.floor(blocks.length * 0.5); i < blocks.length; i++) {
+    // The last such head: lecture notes put a bibliography after every
+    // chapter, and the first one past the middle ended a 125-page course's
+    // progress at page 67.
+    for (i = blocks.length - 1; i >= Math.floor(blocks.length * 0.5); i--) {
       var Bk = blocks[i];
-      if (/^(title|h1|h2|h3)$/.test(Bk.t) && REFERENCES_HEAD.test(Bk.s)) { referencesAt = i; break; }
+      if (REFERENCES_HEAD.test(Bk.s) && (/^(title|h1|h2|h3)$/.test(Bk.t) || Bk.t === 'p')) {
+        // A journal class may set the head at body size, so it was read as a
+        // one-word paragraph. A block that says only "References" is the head.
+        if (Bk.t === 'p') Bk.t = 'h1';
+        referencesAt = i;
+        break;
+      }
     }
-    if (referencesAt >= 0) blocks[referencesAt].ref = true;
+    // APS journals print no head at all: the list simply starts, "[1] K.
+    // Schwarzschild, …". Without its start a paper with six pages of
+    // bibliography reads as unfinished for ever. A supplement may follow the
+    // list, so it can sit well before the end; entries whose numbers climb
+    // are what tell it from a body paragraph that happens to begin "[1]".
+    var refNumber = function (b) {
+      var m = b && b.t === 'p' ? b.s.match(/^\s*\[(\d{1,3})\]\s/) : null;
+      return m ? Number(m[1]) : 0;
+    };
+    if (referencesAt < 0) {
+      // The last such list, not the first: a book with a bibliography after
+      // every chapter must not have its progress end at chapter three.
+      for (i = blocks.length - 1; i >= Math.floor(blocks.length * 0.1) && referencesAt < 0; i--) {
+        if (refNumber(blocks[i]) !== 1) continue;
+        // Entries often share a block ("[4] … [5] …"), so the next block may
+        // open with [3] or [6]: what matters is that the numbers climb.
+        var last = 1, climbs = 0;
+        for (var k = i + 1; k < Math.min(blocks.length, i + 14) && climbs < 2; k++) {
+          var n = refNumber(blocks[k]);
+          if (n > last && n <= last + 6) { last = n; climbs++; }
+        }
+        if (climbs >= 2) referencesAt = i;
+      }
+    }
+    if (referencesAt >= 0) {
+      blocks[referencesAt].ref = true;
+      var listed = refNumber(blocks[referencesAt]) ? referencesAt : referencesAt + 1;
+      if (refNumber(blocks[listed]) === 1) {
+        var merged = blocks.slice(0, listed);
+        var lastRef = null;
+        var expect = 1;
+        for (i = listed; i < blocks.length; i++) {
+          var Bc = blocks[i];
+          var plain = Bc.t === 'p' && !Bc.runs;
+          // One entry per block: "[4] M. Salgado, … (2003). [5] E. Gallo, …"
+          // is two references that happened to share a line.
+          var pieces = plain ? Bc.s.split(/\s+(?=\[\d{1,3}\]\s)/) : [Bc.s];
+          for (var q = 0; q < pieces.length; q++) {
+            var piece = { t: Bc.t, s: pieces[q] };
+            for (var key in Bc) if (key !== 's' && key !== 'ref') piece[key] = Bc[key];
+            if (q === 0 && Bc.ref) piece.ref = true;
+            var n2 = plain ? refNumber(piece) : 0;
+            if (n2 && n2 >= expect && n2 <= expect + 6) {
+              expect = n2 + 1;
+              merged.push(piece);
+              lastRef = piece;
+              continue;
+            }
+            // An entry runs over several lines, and a line break became a
+            // paragraph break: "[8] A. Karle, … for the con-" / "version of
+            // heat into mechanical energy". Unnumbered text continues the
+            // entry above.
+            if (lastRef && plain && !n2 && piece.s.length < 400 && Bc.p - lastRef.p <= 1) {
+              lastRef.s = /-$/.test(lastRef.s) && !/^[a-z]/.test(piece.s)
+                ? lastRef.s + piece.s // "Einstein-Gauss-" + "Bonnet": a real hyphen
+                : joinLines(lastRef.s, piece.s);
+              continue;
+            }
+            merged.push(piece);
+            lastRef = null;
+          }
+        }
+        blocks = merged;
+      }
+    }
 
     // Character offsets.
     var offsets = [];
@@ -1844,6 +2266,7 @@
       bodySize: bodySize,
       pageWidth: pages[0] ? pages[0].width : 612,
       title: title,
+      arxivId: (pages[0] && pages[0].arxivStamp) || null,
       author: plausibleAuthor(meta.author) ? cleanText(meta.author) : null,
       pageCount: pages.length,
       blocks: blocks,
@@ -1973,6 +2396,33 @@
     return name;
   }
 
+  /**
+   * The submission number arXiv stamps down the left margin of every PDF it
+   * serves: "arXiv:2003.12291v3  [gr-qc]  18 Oct 2020". It is set rotated, so
+   * the layout drops it with the rest of the margin — and without it a paper
+   * that has its LaTeX on arXiv is recognised from pixels instead of read from
+   * source. Read it off the raw text layer instead.
+   *
+   * Only the stamp's own shape counts. An abstract that says "as argued in
+   * [arXiv:1206.4916]" names somebody else's paper, and taking that for this
+   * one would replace the whole document with the one it cites.
+   */
+  var STAMP_ID = '((?:\\d{4}\\.\\d{4,5})|(?:[a-z-]+(?:\\.[A-Z]{2})?\\/\\d{7}))(v\\d+)?';
+  var STAMP_DATED = new RegExp('^\\s*arXiv:\\s*' + STAMP_ID + '\\s+(?:\\[[^\\]]+\\]\\s+)?\\d{1,2}\\s+[A-Z][a-z]{2}', 'i');
+  var STAMP_BARE = new RegExp('^\\s*arXiv:\\s*' + STAMP_ID + '\\s*(?:\\[[^\\]]+\\])?\\s*$', 'i');
+
+  function arxivStamp(items) {
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (typeof it.str !== 'string' || it.str.indexOf('arXiv') < 0) continue;
+      var t = it.transform || [1, 0, 0, 1];
+      var rotated = Math.abs(t[1]) > Math.abs(t[0]);
+      var m = it.str.match(STAMP_DATED) || (rotated ? it.str.match(STAMP_BARE) : null);
+      if (m) return m[1] + (m[2] || '');
+    }
+    return null;
+  }
+
   async function readMeta(pdf) {
     var meta = { title: null, author: null, outline: null };
     try {
@@ -2046,6 +2496,7 @@
     var seenIds = {};
     var quiet = 0;
     var loadFonts = true; // stop once the document stops introducing new fonts
+    var stamp = null;
 
     for (var p = 1; p <= total; p++) {
       var page = await pdf.getPage(p);
@@ -2059,6 +2510,7 @@
       try { ops = await page.getOperatorList(); } catch (e) {}
       var vp = page.getViewport({ scale: 1 });
       var tc = await page.getTextContent();
+      if (p <= 2 && !stamp) stamp = arxivStamp(tc.items);
       var freshFonts = 0;
       var runs = [];
       for (var i = 0; i < tc.items.length; i++) {
@@ -2098,6 +2550,7 @@
       }
       if (onProgress && (p % 5 === 0 || p === total)) onProgress(p, total);
     }
+    if (pages[0]) pages[0].arxivStamp = stamp;
     return pages;
   }
 
@@ -2151,6 +2604,64 @@
   // Switching pages releases the old one; PDFDocumentProxy.destroy releases
   // the final page when the document is closed. No raster canvases are kept.
   var renderedPages = new WeakMap();
+
+  function parseHexRgb(hex) {
+    if (typeof hex !== 'string') return null;
+    var clean = hex.replace(/^#/, '');
+    if (clean.length === 3) clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+    if (clean.length !== 6) return null;
+    var n = parseInt(clean, 16);
+    if (!isFinite(n)) return null;
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  /**
+   * Recolour a black-on-white PDF crop onto the reader's exact paper and ink
+   * colours so equations melt seamlessly into light, sepia, and dark pages.
+   */
+  function tintCanvas(ctx, w, h, bgHex, fgHex) {
+    var bg = parseHexRgb(bgHex);
+    var fg = parseHexRgb(fgHex);
+    if (!bg || !fg || typeof ctx.getImageData !== 'function') return;
+    var img = ctx.getImageData(0, 0, w, h);
+    var d = img.data;
+    var br = bg[0], bgc = bg[1], bb = bg[2];
+    var fr = fg[0], fgc = fg[1], fb = fg[2];
+    var darkBg = (0.299 * br + 0.587 * bgc + 0.114 * bb) < 128;
+    for (var i = 0; i < d.length; i += 4) {
+      var r = d[i], g = d[i + 1], b = d[i + 2];
+      var max = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      var min = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      var chroma = max - min;
+      var lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      if (lum >= 0.965 && chroma < 14) {
+        d[i] = br; d[i + 1] = bgc; d[i + 2] = bb;
+        continue;
+      }
+      if (chroma < 28) {
+        // Pure ink-on-paper anti-aliased glyph blending.
+        var ink = 1 - lum;
+        d[i] = Math.round(br + (fr - br) * ink);
+        d[i + 1] = Math.round(bgc + (fgc - bgc) * ink);
+        d[i + 2] = Math.round(bb + (fb - bb) * ink);
+      } else if (!darkBg) {
+        // Light/sepia paper: multiply onto paper warmth while preserving colour.
+        d[i] = Math.round((r * br) / 255);
+        d[i + 1] = Math.round((g * bgc) / 255);
+        d[i + 2] = Math.round((b * bb) / 255);
+      } else {
+        // Dark paper: invert luminance while preserving hue legibility.
+        var inkC = 1 - lum;
+        var cr = Math.min(255, Math.round(r * 0.65 + 115));
+        var cg = Math.min(255, Math.round(g * 0.65 + 115));
+        var cb = Math.min(255, Math.round(b * 0.65 + 115));
+        d[i] = Math.round(br + (cr - br) * inkC);
+        d[i + 1] = Math.round(bgc + (cg - bgc) * inkC);
+        d[i + 2] = Math.round(bb + (cb - bb) * inkC);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
 
   function renderRegion(pdf, o) {
     var makeCanvas = o.createCanvas;
@@ -2213,8 +2724,14 @@
           }
         }
 
-        var url = canvas.toDataURL('image/jpeg', o.quality || 0.72);
-        return { url: url, w: cw, h: ch };
+        if (o.tint && o.tint.bg && o.tint.fg) {
+          tintCanvas(canvas.getContext('2d', { alpha: false }), cw, ch, o.tint.bg, o.tint.fg);
+        }
+
+        var url = o.format === 'png'
+          ? canvas.toDataURL('image/png')
+          : canvas.toDataURL('image/jpeg', o.quality || 0.72);
+        return { url: url, w: cw, h: ch, scale: vp.scale };
       }).catch(function (error) {
         page.cleanup();
         renderedPages.delete(pdf);
@@ -2231,6 +2748,7 @@
     buildDoc: buildDoc,
     collectPages: collectPages,
     readMeta: readMeta,
+    arxivStamp: arxivStamp,
     renderRegion: renderRegion,
     cleanText: cleanText,
     normKey: normKey,
@@ -2326,7 +2844,11 @@
           if (!pdf) throw new Error('no document open');
           var page = await pdf.getPage(1);
           var vp = page.getViewport({ scale: 1 });
-          sendPayload(id, JSON.stringify({ pages: pdf.numPages, width: vp.width, height: vp.height }));
+          // One page of text is cheap next to an extraction, and the stamp
+          // decides whether the extraction is needed at all.
+          var stamp = null;
+          try { stamp = Layout.arxivStamp((await page.getTextContent()).items); } catch (e) {}
+          sendPayload(id, JSON.stringify({ pages: pdf.numPages, width: vp.width, height: vp.height, arxivId: stamp }));
           post({ k: 'done', id: id });
         } catch (e) { fail(id, e); }
       })();
@@ -2347,14 +2869,16 @@
       })();
     },
 
-    /** Render a normalised region of a page to a JPEG data payload. */
-    region: function (id, pageNum, x, y, w, h, targetPx, quality, trim, padRatio) {
+    /** Render a normalised region of a page to a JPEG or PNG data payload. */
+    region: function (id, pageNum, x, y, w, h, targetPx, quality, trim, padRatio, format, bg, fg) {
       (async function () {
         try {
           if (!pdf) throw new Error('no document open');
           var out = await Layout.renderRegion(pdf, {
             page: pageNum, x: x, y: y, w: w, h: h,
             targetPx: targetPx, quality: quality, trim: trim, padRatio: padRatio,
+            format: format,
+            tint: bg && fg ? { bg: bg, fg: fg } : null,
             createCanvas: function (cw, ch) {
               var c = document.createElement('canvas');
               c.width = cw; c.height = ch;
@@ -2362,7 +2886,7 @@
             },
           });
           sendPayload(id, out.url.slice(out.url.indexOf(',') + 1));
-          post({ k: 'done', id: id, w: out.w, h: out.h });
+          post({ k: 'done', id: id, w: out.w, h: out.h, scale: out.scale });
         } catch (e) { fail(id, e); }
       })();
     },

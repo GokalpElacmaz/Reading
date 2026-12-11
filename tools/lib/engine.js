@@ -118,7 +118,7 @@ function katexError(latex, macros) {
  * formula, and the interesting work — framing, repair, deciding what to trust —
  * is downstream of it, so replies can be cached by image.
  */
-async function recognize({ endpoint, cache, trace }, image, context, pageText, pageTextIsOcr) {
+async function recognize({ endpoint, cache, trace, evidence, service }, image, context, pageText, pageTextIsOcr) {
   const key = cache
     ? path.join(
         cache,
@@ -127,6 +127,7 @@ async function recognize({ endpoint, cache, trace }, image, context, pageText, p
           // A traced reply carries the working and an untraced one does not,
           // so they are not interchangeable entries.
           .update(image + '|' + (context || '') + '|' + (pageText || '') + (trace ? '|trace' : ''))
+          .update(JSON.stringify({ evidence, service, pageTextIsOcr }))
           .digest('hex')
           .slice(0, 32) + '.json'
       )
@@ -142,15 +143,43 @@ async function recognize({ endpoint, cache, trace }, image, context, pageText, p
       pageText: pageText || undefined,
       pageTextIsOcr: pageTextIsOcr || undefined,
       trace: trace ? true : undefined,
+      ...evidence,
     }),
+    signal: AbortSignal.timeout(240_000),
   });
   if (!response.ok) throw new Error(`${response.status}`);
   const result = await response.json();
-  if (key) {
+  if (key && result.verification?.action !== 'retry') {
     fs.mkdirSync(cache, { recursive: true });
     fs.writeFileSync(key, JSON.stringify(result));
   }
   return { result, cached: false };
+}
+
+/** Drive the app's actual page/crop retry policy from the diagnostic harness. */
+function pageRecognizer(pdf, doc, options) {
+  const ts = require('typescript');
+  const exports = {};
+  const code = ts.transpileModule(fs.readFileSync(path.join(ROOT, 'src/math/pageRecognition.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  vm.runInNewContext(code, { exports, require(name) {
+    if (name !== './ocr') throw new Error(`Unexpected page recognizer dependency: ${name}`);
+    return {
+      mathOcrNeedsPage: () => true,
+      recognizeEquation: async (image, context, text, isOcr, _force, evidence) =>
+        (await recognize({ ...options, evidence }, image, context, text, isOcr)).result,
+    };
+  } });
+  return exports.createEquationRecognizer({
+    renderRegion: async (_id, page, rect, px, quality) => (await crop(pdf, rect, page, px, quality)).base64,
+    renderPage: async (_id, page, targetPx) => {
+      const out = await Layout.renderRegion(pdf, {
+        page, x: 0, y: 0, w: 1, h: 1, targetPx, quality: 0.82, trim: 0, createCanvas,
+      });
+      return out.url.slice(out.url.indexOf(',') + 1);
+    },
+  }, 'diagnostic', doc);
 }
 
 async function health(endpoint) {
@@ -211,6 +240,7 @@ module.exports = {
   katex,
   katexError,
   recognize,
+  pageRecognizer,
   health,
   tex,
 };

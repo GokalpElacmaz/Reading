@@ -89,13 +89,16 @@ const TRANSPARENT = new Set([
 ]);
 
 /** Commands to remove along with the argument they carry. */
-const DISCARD_WITH_ARGUMENT = new Set([
+export const DISCARD_WITH_ARGUMENT = new Set([
   'label', 'index', 'vspace', 'hspace', 'setlength', 'includegraphics', 'graphicspath',
   'bibliographystyle', 'bibliography', 'pagestyle', 'thispagestyle', 'addcontentsline',
   'markboth', 'markright', 'hypersetup', 'affiliation', 'altaffiliation', 'thanks',
   'acknowledgments', 'pacs', 'keywords', 'preprint', 'date', 'newcounter',
   'setcounter', 'addtocounter', 'refstepcounter', 'color', 'textcolor', 'colorbox',
   'phantom', 'vphantom', 'hphantom', 'raisebox', 'scalebox', 'resizebox', 'caption',
+  // The title is the document's own title block; printed here it would read
+  // twice, the second time as the paper's first paragraph.
+  'title', 'shorttitle', 'runningtitle', 'titlerunning', 'authorrunning', 'runningauthor',
 ]);
 
 /** Commands that are pure layout and carry nothing. */
@@ -106,6 +109,25 @@ const DISCARD_BARE = new Set([
   'medskip', 'smallskip', 'noalign', 'relax', 'quad', 'qquad', 'today',
   'columnwidth', 'textwidth', 'linewidth', 'newline', 'frenchspacing', 'flushleft',
 ]);
+
+/** Spacing primitives whose argument is a bare dimension. */
+const SKIPS = new Set(['vskip', 'hskip', 'kern', 'mkern', 'mskip', 'vglue', 'hglue', 'moveleft', 'moveright', 'raise', 'lower']);
+
+const DIMENSION = /^\s*=?\s*-?\s*(?:\d*\.?\d+\s*(?:true\s*)?(?:pt|mm|cm|in|em|ex|bp|pc|sp|dd|cc|mu)|\d*\.?\d*\s*\\[A-Za-z@]+)/;
+const STRETCH = /^\s*(?:plus|minus)\s*-?\s*\d*\.?\d+\s*(?:fil+|pt|mm|cm|in|em|ex|mu)?/;
+
+/** The index just past a TeX dimension (and any `plus`/`minus` stretch) at `from`. */
+function skipDimension(s: string, from: number): number {
+  const m = s.slice(from, from + 40).match(DIMENSION);
+  if (!m) return from;
+  let i = from + m[0].length;
+  for (let k = 0; k < 2; k++) {
+    const st = s.slice(i, i + 30).match(STRETCH);
+    if (!st) break;
+    i += st[0].length;
+  }
+  return i;
+}
 
 export type CiteResolver = (keys: string[]) => string;
 export type RefResolver = (key: string) => string;
@@ -131,8 +153,18 @@ export function texToPlain(
       while (j < s.length && /[A-Za-z]/.test(s[j])) j++;
       let name = s.slice(i + 1, j);
       if (!name) { name = s[i + 1] ?? ''; j = i + 2; }
+      // `\hspace*{…}`, `\section*` — the star changes layout, not meaning.
+      else if (s[j] === '*') j++;
 
       if (name === '\\') { out += ' '; i = skipOptional(s, j); continue; }
+
+      // Plain TeX spacing takes a bare dimension, not a braced argument:
+      // `\vskip 0.2in`, `\kern-2pt`, `\hbox to \hsize{…}`. Left alone the
+      // dimension reads as a word of the paper.
+      if (SKIPS.has(name)) { i = skipDimension(s, j); continue; }
+      if ((name === 'hbox' || name === 'vbox' || name === 'vtop') && /^\s*(?:to|spread)\b/.test(s.slice(j, j + 12))) {
+        j = skipDimension(s, j + s.slice(j).search(/(?:to|spread)\b/) + (/^\s*to/.test(s.slice(j)) ? 2 : 6));
+      }
 
       if (ACCENTS[name]) {
         const arg = readArgument(s, j);

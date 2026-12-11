@@ -1,7 +1,7 @@
 import { LAYOUT_VERSION, type Block, type ExtractedDoc, type InlineRun } from '../pdf/types';
 import { toUnicode } from './inline';
 import { harvestMacros } from './macros';
-import { MATH_SYMBOLS, mathToPlain, readArgument, readGroup, skipOptional, texToPlain } from './text';
+import { DISCARD_WITH_ARGUMENT, MATH_SYMBOLS, mathToPlain, readArgument, readGroup, skipOptional, texToPlain } from './text';
 
 /**
  * The author's LaTeX, turned straight into the reading view.
@@ -61,17 +61,127 @@ const REF_MARK = '\u0001';
 
 type Pending = { runs: InlineRun[]; kind: Block['t']; indent: string };
 
+/** A `\newtheorem`: what the environment prints and which counter it steps. */
+type TheoremKind = { title: string; numbered: boolean; counter: string | null; within: string | null };
+
+function roman(n: number): string {
+  const table: [number, string][] = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+  let out = '';
+  for (const [v, r] of table) while (n >= v) { out += r; n -= v; }
+  return out || String(n);
+}
+
+function letters(n: number): string {
+  let out = '';
+  while (n > 0) { n--; out = String.fromCharCode(65 + (n % 26)) + out; n = Math.floor(n / 26); }
+  return out;
+}
+
+/**
+ * The paper's own theorem environments. `\newtheorem{thm}{Theorem}` is why a
+ * paper's results are `\begin{thm}`, which no fixed list of names can know,
+ * and `\newtheorem{lem}[thm]{Lemma}` is why Lemma 3 can follow Theorem 2.
+ */
+export function theoremKinds(tex: string): Map<string, TheoremKind> {
+  const kinds = new Map<string, TheoremKind>();
+  const rx = /\\newtheorem(\*?)\s*\{([^{}]+)\}\s*(?:\[([^\]]*)\])?\s*\{([^{}]*)\}\s*(?:\[([^\]]*)\])?/g;
+  for (const m of tex.matchAll(rx)) {
+    const name = m[2].trim();
+    if (kinds.has(name)) continue;
+    kinds.set(name, {
+      title: texToPlain(m[4]).trim() || name,
+      numbered: !m[1],
+      counter: m[3]?.trim() || null,
+      within: m[5]?.trim() || null,
+    });
+  }
+  return kinds;
+}
+
 class Builder {
   blocks: Block[] = [];
   private pending: Pending | null = null;
+  /** The author's shorthand, so `\bbR` reads as ℝ in plain text and search. */
+  macros: Record<string, string> = {};
+
+  /** Maths as characters, with the author's no-argument shorthand spelled out. */
+  plainMath(tex: string): string {
+    return mathToPlain(expandSimple(tex, this.macros));
+  }
 
   /** Equation numbers, so `\eqref{key}` reads as the number on the page. */
   labels = new Map<string, string>();
   citations = new Map<string, number>();
   equationCounter = 0;
-  section = 0;
   /** Papers number equations per section ("2.7") or straight through ("7"). */
   numberBySection = false;
+
+  /**
+   * What a `\label` here would name — LaTeX's `\@currentlabel`: the number of
+   * the last section, equation, figure or theorem. `\section{…}\label{sec:x}`
+   * is how a section gets the number "see Sec. 3" prints.
+   */
+  current: string | null = null;
+  /** revtex numbers sections I, II and subsections A, B; article 1, 1.1. */
+  revtex = false;
+  /** Books number from `\chapter`; articles from `\section`. */
+  chapters = false;
+  appendix = false;
+  private counters = [0, 0, 0, 0];
+  figures = 0;
+  tables = 0;
+  theorems = new Map<string, TheoremKind>();
+  private theoremCounts = new Map<string, number>();
+
+  /** Advances the counters for a numbered heading; returns what it prints. */
+  heading(kind: string): string | null {
+    const order = this.chapters
+      ? ['chapter', 'section', 'subsection', 'subsubsection']
+      : ['section', 'subsection', 'subsubsection'];
+    const level = order.indexOf(kind);
+    if (level < 0) return null;
+    this.counters[level]++;
+    for (let l = level + 1; l < this.counters.length; l++) this.counters[l] = 0;
+    if (level === 0) {
+      if (this.numberBySection || (this.revtex && this.appendix)) this.equationCounter = 0;
+      for (const [name, kind] of this.theorems) if (kind.within) this.theoremCounts.delete(kind.counter || name);
+    }
+    this.current = this.sectionRef(level);
+    if (this.revtex) return `${this.part(level)}.`;
+    return this.current;
+  }
+
+  startAppendix() {
+    this.appendix = true;
+    this.counters = [0, 0, 0, 0];
+  }
+
+  /** One level of a section number, as that level is numbered. */
+  private part(level: number): string {
+    const n = this.counters[level];
+    if (level === 0) return this.appendix ? letters(n) : this.revtex ? roman(n) : String(n);
+    return this.revtex && level === 1 ? letters(n) : String(n);
+  }
+
+  /** How `\ref` prints a section: "2.1", or revtex's "II A". */
+  private sectionRef(level: number): string {
+    const parts: string[] = [];
+    for (let l = 0; l <= level; l++) parts.push(this.part(l));
+    return parts.join(this.revtex ? ' ' : '.');
+  }
+
+  /** A theorem-like environment's number, or null when it is unnumbered. */
+  theorem(env: string): string | null {
+    const kind = this.theorems.get(env);
+    if (!kind || !kind.numbered) return null;
+    const key = kind.counter || env;
+    const n = (this.theoremCounts.get(key) ?? 0) + 1;
+    this.theoremCounts.set(key, n);
+    const within = kind.within || this.theorems.get(key)?.within;
+    const number = within && this.counters[0] ? `${this.part(0)}.${n}` : String(n);
+    this.current = number;
+    return number;
+  }
 
   text(value: string, kind: Block['t'] = 'p', indent = '') {
     if (!value) return;
@@ -88,7 +198,7 @@ class Builder {
     // the alternative is a WebView behind nearly every paragraph in a physics
     // paper, and that is the difference between a list that scrolls and one
     // that does not.
-    const plain = toUnicode(tex);
+    const plain = toUnicode(expandSimple(tex, this.macros));
     if (plain != null) { this.text(plain, kind, indent); return; }
     const target = this.open(kind, indent);
     target.runs.push({ t: 'math', source: tex, latex: tex });
@@ -106,7 +216,7 @@ class Builder {
     if (!p) return;
 
     const runs = collapse(p.runs);
-    const body = runs.map((r) => (r.t === 'text' ? r.s : mathToPlain(r.source))).join('');
+    const body = runs.map((r) => (r.t === 'text' ? r.s : this.plainMath(r.source))).join('');
     const s = (p.indent + body).replace(/\s+/g, ' ').trim();
     if (!s) return;
     const block: Block = { t: p.kind, s, p: 1 };
@@ -122,7 +232,7 @@ class Builder {
     if (!tex.trim()) return;
     this.blocks.push({
       t: 'math',
-      s: mathToPlain(raw),
+      s: this.plainMath(raw),
       raw,
       latex: tex,
       latexFromSource: true,
@@ -139,8 +249,10 @@ class Builder {
 
   nextEquationNumber(): string {
     this.equationCounter++;
-    return this.numberBySection && this.section
-      ? `${this.section}.${this.equationCounter}`
+    const section = this.counters[0] ? this.part(0) : '';
+    if (this.revtex && this.appendix && section) return `${section}${this.equationCounter}`;
+    return this.numberBySection && section
+      ? `${section}.${this.equationCounter}`
       : String(this.equationCounter);
   }
 }
@@ -283,22 +395,95 @@ export function stripDefinitions(text: string): string {
  * it — `\be` is only an equation when the author said it was.
  */
 export function expandEnvironmentShorthand(text: string, macros: Record<string, string>): string {
-  const rewrites: [RegExp, string][] = [];
+  const rewrites: [RegExp, (...groups: string[]) => string][] = [];
   for (const [name, body] of Object.entries(macros)) {
-    const open = body.trim().match(/^\\begin\s*\{([A-Za-z*]+)\}$/);
-    const close = body.trim().match(/^\\end\s*\{([A-Za-z*]+)\}$/);
-    const env = open?.[1] ?? close?.[1];
-    if (!env || !(DISPLAY_MATH.has(env) || LISTS.has(env) || QUOTED.has(env))) continue;
+    // `\be` → `\begin{equation}`, and its labelling cousin
+    // `\newcommand{\be}[1]{\begin{equation}\label{#1}}`, written `\be{eq:x}`.
+    const m = body.trim().match(/^\\(begin|end)\s*\{([A-Za-z*]+)\}((?:\s*\\label\s*\{#\d\})*)\s*$/);
+    if (!m) continue;
+    const env = m[2];
+    if (!(DISPLAY_MATH.has(env) || LISTS.has(env) || QUOTED.has(env))) continue;
     const command = name.slice(1);
     if (!/^[A-Za-z]+$/.test(command)) continue;
-    rewrites.push([
-      new RegExp(`\\\\${command}(?![A-Za-z])`, 'g'),
-      open ? `\\begin{${env}}` : `\\end{${env}}`,
-    ]);
+    const params = Math.max(0, ...[...body.matchAll(/#(\d)/g)].map((p) => Number(p[1])));
+    const fill = (args: string[]) => body.trim().replace(/#(\d)/g, (_w, n: string) => args[Number(n) - 1] ?? '');
+    if (params) {
+      rewrites.push([
+        new RegExp(`\\\\${command}(?![A-Za-z])${'\\s*\\{([^{}]*)\\}'.repeat(params)}`, 'g'),
+        (...groups) => fill(groups.slice(1, 1 + params)),
+      ]);
+    }
+    // Used bare — or the argument form above did not match — it still opens
+    // or closes the environment; only the label is lost.
+    rewrites.push([new RegExp(`\\\\${command}(?![A-Za-z])`, 'g'), () => fill([]).replace(/\\label\s*\{\s*\}/g, '')]);
   }
   let out = text;
-  for (const [rx, replacement] of rewrites) out = out.replace(rx, replacement);
+  for (const [rx, replacement] of rewrites) out = out.replace(rx, replacement as any);
   return out;
+}
+
+/**
+ * `\def\eq#1{Eq.~(\ref{#1})}` and `\fig{…}`: an author's shorthand for a
+ * cross-reference. KaTeX expands macros in formulas, but prose is decoded
+ * here, and an unknown `\eq{sec:model}` there reads as the bare key. Only
+ * macros that exist to wrap a reference are expanded — a general expander
+ * would also rewrite shorthand meant for maths.
+ */
+export function expandReferenceShorthand(text: string, macros: Record<string, string>): string {
+  let out = text;
+  for (const [name, body] of Object.entries(macros)) {
+    if (!/\\(?:ref|eqref|autoref|cref|Cref|cite[a-z]*)\s*\{\s*#\d\s*\}/.test(body) || body.length > 200) continue;
+    const command = name.slice(1);
+    if (!/^[A-Za-z]+$/.test(command)) continue;
+    const params = Math.max(0, ...[...body.matchAll(/#(\d)/g)].map((p) => Number(p[1])));
+    if (!params || params > 3) continue;
+    const rx = new RegExp(`\\\\${command}(?![A-Za-z])${'\\s*\\{([^{}]*)\\}'.repeat(params)}`, 'g');
+    out = out.replace(rx, (...groups: string[]) => body.replace(/#(\d)/g, (_w, n: string) => groups[Number(n)] ?? ''));
+  }
+  return out;
+}
+
+/** Positions of `pattern` that sit at brace depth zero — outside any definition. */
+function atTopLevel(text: string, pattern: RegExp): { index: number; length: number }[] {
+  const hits: { index: number; length: number }[] = [];
+  const rx = new RegExp(pattern.source, 'g');
+  let depth = 0;
+  let scanned = 0;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(text))) {
+    for (; scanned < m.index; scanned++) {
+      const c = text[scanned];
+      if (c === '\\') scanned++;
+      else if (c === '{') depth++;
+      else if (c === '}') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) hits.push({ index: m.index, length: m[0].length });
+  }
+  return hits;
+}
+
+/**
+ * Preamble and body. The body starts at the `\begin{document}` LaTeX would
+ * act on — not one quoted inside a definition. Older papers abbreviate even
+ * this: `\def\bd{\begin{document}}` and then `\bd`, in which case splitting
+ * on the first literal match puts the whole paper in the "preamble" and
+ * leaves nothing to read.
+ */
+export function documentParts(text: string, macros: Record<string, string>): { preamble: string; body: string } {
+  const marks = (env: 'begin' | 'end') => {
+    const names = Object.entries(macros)
+      .filter(([, v]) => new RegExp(`^\\s*\\\\${env}\\s*\\{document\\}\\s*$`).test(v))
+      .map(([k]) => escapeRx(k.slice(1)));
+    const literal = `\\\\${env}\\s*\\{document\\}`;
+    // A shorthand counts where it is used, not where `\def\bd` names it.
+    const short = names.length ? `|(?<!\\\\(?:def|let|newcommand|renewcommand|providecommand)\\s*\\{?)\\\\(?:${names.join('|')})(?![A-Za-z])` : '';
+    return atTopLevel(text, new RegExp(literal + short));
+  };
+  const start = marks('begin')[0];
+  if (!start) return { preamble: '', body: text };
+  const from = start.index + start.length;
+  const end = marks('end').find((m) => m.index >= from);
+  return { preamble: text.slice(0, start.index), body: text.slice(from, end ? end.index : text.length) };
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +519,16 @@ function normaliseMath(body: string, env: string): string {
     .replace(/(\\begin\s*\{(?:array|tabular)\}\s*)\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g, (_w, head: string, spec: string) =>
       `${head}{${spec.replace(/[@><!]\{[^{}]*\}/g, '').replace(/p\{[^{}]*\}/g, 'l').replace(/[^lcr|]/g, '') || 'l'}}`
     )
-    .trim();
+    // A cell spanning columns: KaTeX has no `\multicolumn`, and the content
+    // in one cell beats a table that does not draw at all.
+    .replace(/\\multicolumn\s*\{[^{}]*\}\s*\{[^{}]*\}\s*/g, '')
+    // "by (\ref{eq:Cartan})" over an equals sign: the number, as in prose.
+    .replace(/\\eqref\s*\{([^{}]*)\}/g, `\\text{(${REF_MARK}$1${REF_MARK})}`)
+    .replace(/\\(?:ref|autoref|cref)\s*\{([^{}]*)\}/g, `\\text{${REF_MARK}$1${REF_MARK}}`)
+    .trim()
+    // `d\omega\,.\ ` ends in a control space; trimmed, it is a lone backslash
+    // that swallows the `\end{aligned}` put after it.
+    .replace(/(^|[^\\])((?:\\\\)*)\\$/, '$1$2');
 
   // KaTeX renders maths, not page layout: `align` is a document environment,
   // `aligned` is the same alignment inside one formula.
@@ -488,11 +682,12 @@ function walk(source: string, out: Builder, ctx: Ctx, kind: Block['t'] = 'p', in
         const bare = name.replace(/\*$/, '');
         const k = skipOptional(s, j);
         const arg = readArgument(s, k);
-        if (bare === 'section' || bare === 'chapter' || bare === 'part') {
-          out.section++;
-          if (out.numberBySection) out.equationCounter = 0;
+        const number = name.endsWith('*') ? null : out.heading(bare);
+        if (number) {
+          for (const m of (arg?.body ?? '').matchAll(/\\label\s*\{([^{}]*)\}/g)) out.labels.set(m[1].trim(), out.current!);
         }
-        out.block(heading, plain(arg?.body ?? ''));
+        const title = plainTitle(arg?.body ?? '', ctx, out.macros);
+        out.block(heading, number && title ? `${number} ${title}` : title);
         i = arg ? arg.end : k;
         continue;
       }
@@ -515,6 +710,26 @@ function walk(source: string, out: Builder, ctx: Ctx, kind: Block['t'] = 'p', in
       }
 
       if (name === 'par') { out.flush(); i = j; continue; }
+
+      if (name === 'appendix') { out.startAppendix(); i = j; continue; }
+
+      if (name === 'label') {
+        const arg = readArgument(s, j);
+        const key = (arg?.body ?? '').trim();
+        if (key && out.current && !out.labels.has(key)) out.labels.set(key, out.current);
+        i = arg ? arg.end : j;
+        continue;
+      }
+
+      // Dropped here, where the whole argument is in view. The prose decoder
+      // below is handed a chunk that stops at the next `$` or `\`, so
+      // `\title{… in $4D$ …}` would reach it cut in half and half of it print.
+      if (DISCARD_WITH_ARGUMENT.has(name.replace(/\*$/, ''))) {
+        const k = skipOptional(s, j);
+        const arg = readArgument(s, k);
+        i = arg ? arg.end : k;
+        continue;
+      }
 
       // Everything else is prose. Hand the smallest possible slice to the text
       // decoder, so one unknown command cannot swallow a paragraph.
@@ -582,6 +797,7 @@ function emitDisplay(body: string, env: string, out: Builder) {
     for (const m of row.matchAll(/\\label\s*\{([^{}]*)\}/g)) out.labels.set(m[1].trim(), number);
   }
   if (numbered && firstNumber) {
+    out.current = firstNumber;
     for (const m of body.matchAll(/\\label\s*\{([^{}]*)\}/g)) {
       if (!out.labels.has(m[1].trim())) out.labels.set(m[1].trim(), firstNumber);
     }
@@ -628,7 +844,14 @@ function environment(
     // page it was printed on is one tap away.
     if (/\\begin\s*\{(?:tabular|array|longtable)/.test(body)) tables(body, out, ctx);
     const caption = captionOf(body, ctx);
-    if (caption) out.block('caption', caption);
+    if (caption) {
+      // LaTeX steps the counter at `\caption`, so an uncaptioned float has no
+      // number — and every `\ref` to one in the text expects the printed one.
+      const isTable = /table/.test(bare);
+      const number = String(isTable ? ++out.tables : ++out.figures);
+      for (const m of body.matchAll(/\\label\s*\{([^{}]*)\}/g)) out.labels.set(m[1].trim(), number);
+      out.block('caption', `${isTable ? 'Table' : 'Figure'} ${number}. ${caption}`);
+    }
     return;
   }
 
@@ -649,12 +872,21 @@ function environment(
     return;
   }
 
-  if (THEOREMS[bare]) {
+  if (bare === 'appendix' || bare === 'appendices') {
+    out.startAppendix();
+    walk(body, out, ctx, kind, indent);
+    return;
+  }
+
+  const declared = out.theorems.get(env) ?? out.theorems.get(bare);
+  if (declared || THEOREMS[bare]) {
     out.flush();
     let inner = body;
     const optional = inner.match(/^\s*\[([^\]]*)\]/);
     if (optional) inner = inner.slice(optional[0].length);
-    out.text(`${THEOREMS[bare]}${optional ? ` (${texToPlain(optional[1], ctx)})` : ''}. `, 'quote');
+    const name = declared?.title ?? THEOREMS[bare];
+    const number = declared ? out.theorem(out.theorems.has(env) ? env : bare) : null;
+    out.text(`${name}${number ? ` ${number}` : ''}${optional ? ` (${texToPlain(optional[1], ctx)})` : ''}. `, 'quote');
     walk(inner, out, ctx, 'quote', '');
     out.flush();
     return;
@@ -707,25 +939,21 @@ export function buildDocFromTex(files: TexFile[], options: TexDocOptions = {}): 
   const macros = harvestMacros(files.map((f) => stripComments(f.text)).join('\n'));
   const resolved = resolveInputs(stripComments(main.text), files);
 
-  const split = resolved.split(/\\begin\s*\{document\}/);
-  const preamble = split[0] ?? '';
-  const documentBody = expandEnvironmentShorthand(
-    stripDefinitions(
-      spliceBibliography(
-      (split.length > 1 ? split.slice(1).join('\\begin{document}') : resolved).split(
-        /\\end\s*\{document\}/
-      )[0],
-        files
-      )
-    ),
+  const { preamble, body } = documentParts(resolved, macros);
+  let documentBody = expandReferenceShorthand(
+    expandEnvironmentShorthand(stripDefinitions(spliceBibliography(body, files)), macros),
     macros
   );
 
   const out = new Builder();
+  out.macros = macros;
   // `\numberwithin{equation}{section}` and revtex's default both restart the
   // equation counter at every section: the printed number is "2.7", not "7".
   out.numberBySection =
     /\\numberwithin\s*\{equation\}\s*\{section\}|\\@addtoreset\s*\{equation\}/.test(preamble);
+  out.revtex = /\\documentclass\s*(?:\[[^\]]*\])?\s*\{\s*revtex/i.test(preamble);
+  out.chapters = /\\chapter\s*\*?\s*[[{]/.test(documentBody);
+  out.theorems = theoremKinds(files.map((f) => stripComments(f.text)).join('\n'));
 
   // The bibliography defines the numbers, so it is read before the prose that
   // cites it. Papers whose .bbl was not submitted fall back to first-use order.
@@ -748,7 +976,19 @@ export function buildDocFromTex(files: TexFile[], options: TexDocOptions = {}): 
     ref: (key) => `${REF_MARK}${key}${REF_MARK}`,
   };
 
-  const title = pickTitle(preamble, documentBody, ctx, macros) || options.title || null;
+  let title = pickTitle(preamble, documentBody, ctx, macros);
+  if (!title) {
+    // Set by hand rather than with `\title`: printed once, as the title, and
+    // not a second time as the paper's first paragraph.
+    const shown = displayedTitle(documentBody, ctx, macros);
+    if (shown) {
+      title = shown.title;
+      for (const [from, to] of [...shown.cuts].reverse()) {
+        documentBody = documentBody.slice(0, from) + documentBody.slice(to);
+      }
+    }
+  }
+  title = title || options.title || null;
   const author = pickAuthor(preamble, ctx, macros);
   if (title) out.block('title', title);
 
@@ -819,9 +1059,84 @@ function pickTitle(
     let from = at + source.slice(at).indexOf('title') + 'title'.length;
     from = skipOptional(source, from);
     const arg = readArgument(source, from);
-    const value = texToPlain(expandSimple(arg?.body ?? '', macros), ctx).replace(/\s+/g, ' ').trim();
+    const value = plainTitle(arg?.body ?? '', ctx, macros);
     // `\title{My Title}` is what an unedited template says.
     if (value && !/^(my )?title$/i.test(value)) return value.slice(0, 300);
+  }
+  return null;
+}
+
+/** A title as words: the author's shorthand expanded, and `$4D$` set as "4D". */
+function plainTitle(raw: string, ctx: Ctx, macros: Record<string, string>): string {
+  const words = expandSimple(raw, macros).replace(/\$([^$]+)\$/g, (_w, m: string) => toUnicode(m) ?? mathToPlain(m));
+  return texToPlain(words, ctx).replace(/\s+/g, ' ').trim();
+}
+
+/** The `{` that opens the group `at` sits in, or -1 at top level. */
+function enclosingBrace(text: string, at: number, limit = 600): number {
+  let depth = 0;
+  for (let i = at - 1; i >= Math.max(0, at - limit); i--) {
+    if (text[i - 1] === '\\') continue;
+    if (text[i] === '}') depth++;
+    else if (text[i] === '{') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A title set by hand. Older papers, and plenty of newer ones, never call
+ * `\title`: they open with `{\LARGE\bf …}`, a run of `\centerline{\Large …}`,
+ * or a `\section*` in a centred block. That is still the title, and a paper
+ * with none cannot be found again on the shelf.
+ *
+ * Only the front matter is looked at, and only consecutive pieces in the same
+ * size join — the author line underneath is nearly always set smaller.
+ */
+function displayedTitle(
+  body: string,
+  ctx: Ctx,
+  macros: Record<string, string>
+): { title: string; cuts: [number, number][] } | null {
+  const firstSection = body.search(/\\(?:section|chapter)\s*\{|\\begin\s*\{abstract\}|\\abstract\b/);
+  const front = body.slice(0, Math.min(firstSection < 0 ? 6000 : firstSection, 6000));
+
+  const sizes = /\\(LARGE|Large|huge|Huge)(?![A-Za-z])/g;
+  const cuts: [number, number][] = [];
+  const parts: string[] = [];
+  let size = '';
+  let m: RegExpExecArray | null;
+  while ((m = sizes.exec(front))) {
+    if (size && m[1] !== size) break;
+    const open = enclosingBrace(front, m.index);
+    const group = open >= 0 ? readGroup(front, open) : null;
+    if (!group) continue;
+    let start = open;
+    const command = front.slice(0, open).match(/\\(?:centerline|mbox|textbf|begin\s*\{center\})\s*$/);
+    if (command) start -= command[0].length;
+    if (cuts.length) {
+      // Between pieces of one title there is only layout.
+      const gap = front.slice(cuts[cuts.length - 1][1], start).replace(/\\[A-Za-z]+\*?(\s*\{[^{}]*\})?|\\\\(\[[^\]]*\])?/g, '');
+      if (/\S/.test(gap)) break;
+    }
+    const text = plainTitle(group.body.replace(sizes, ''), ctx, macros);
+    sizes.lastIndex = group.end;
+    if (!text || text.length > 300) continue;
+    size = m[1];
+    parts.push(text);
+    cuts.push([start, group.end]);
+  }
+  if (parts.length) return { title: parts.join(' ').slice(0, 300), cuts };
+
+  // `\section*{…}` as the first thing in a centred block is a title page.
+  const centred = front.match(/\\begin\s*\{center\}([\s\S]*?)\\end\s*\{center\}/);
+  if (centred && /^\s*\\section\*/.test(centred[1])) {
+    const at = (centred.index ?? 0) + centred[0].indexOf('\\section*');
+    const arg = readArgument(front, skipOptional(front, at + '\\section*'.length));
+    const text = arg ? plainTitle(arg.body, ctx, macros) : '';
+    if (arg && text) return { title: text.slice(0, 300), cuts: [[at, arg.end]] };
   }
   return null;
 }

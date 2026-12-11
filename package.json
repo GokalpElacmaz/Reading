@@ -45,6 +45,7 @@
     "fixtures:build": "node tools/build-fixtures.js",
     "verify:pipeline": "npm run fixtures:build && node tools/verify-pipeline.js",
     "verify:crops": "node tools/verify-crops.js",
+    "verify:page-recognition": "node tools/verify-page-recognition.js",
     "verify:tex": "node tools/verify-tex.js",
     "verify:math": "node tools/verify-math.js",
     "verify:truth": "node tools/verify-truth.js"

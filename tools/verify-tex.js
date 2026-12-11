@@ -9,6 +9,8 @@
  *
  *   node tools/verify-tex.js 1706.03762 gr-qc/0602001 [--blocks 20]
  *   node tools/verify-tex.js path/to/submission.tar.gz
+ *
+ * Sources cached in .trace/sources (by verify-truth) are read from there.
  */
 const fs = require('fs');
 const path = require('path');
@@ -94,9 +96,16 @@ function preview(s, n = 120) {
   return (s.length > n ? s.slice(0, n) + '…' : s).replace(/\n/g, ' ');
 }
 
+/** Sources verify-truth already fetched, so arXiv is asked once per paper. */
+const CACHE = path.join(ROOT, '.trace', 'sources');
+
 async function run(target, showBlocks, tex) {
-  const raw = fs.existsSync(target) ? fs.readFileSync(target) : await eprint(target);
-  const files = sourceFiles(raw);
+  const cached = path.join(CACHE, `${target.replace(/\//g, '_')}.json`);
+  const files = fs.existsSync(target)
+    ? sourceFiles(fs.readFileSync(target))
+    : fs.existsSync(cached)
+      ? JSON.parse(fs.readFileSync(cached, 'utf8'))
+      : sourceFiles(await eprint(target));
   console.log(`\n=== ${target} — ${files.length} source file(s) ===`);
   if (!files.length) {
     console.log('  no LaTeX source (author submitted a PDF)');

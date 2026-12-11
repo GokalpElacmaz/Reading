@@ -58,26 +58,18 @@ function shorten(value, n = 90) {
 // The answer key
 // ---------------------------------------------------------------------------
 
-/** The stamp arXiv prints down the margin, as LibraryProvider reads it. */
+/** Any arXiv number on page one: a fallback for naming the answer key only. */
 const STAMP = /arXiv[:\s]\s*((?:\d{4}\.\d{4,5})|(?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}))(v\d+)?/i;
 
 /**
  * Which submission this is. `stampSeen` records whether the app itself could
- * have told: it looks for the stamp in the extracted blocks, and a stamp the
- * extractor did not keep sends a paper with source down the slow path.
+ * have told: a stamp the engine did not read sends a paper with source down
+ * the slow path.
  */
 async function identify(file, doc, pdf) {
-  let stampSeen = false;
-  let id = null;
-  for (const block of doc.blocks) {
-    if (block.p > 2) break;
-    const m = block.s.match(STAMP);
-    if (m) {
-      stampSeen = true;
-      id = m[1] + (m[2] || '');
-      break;
-    }
-  }
+  // What LibraryProvider uses: the engine's own reading of the margin stamp.
+  let id = doc.arxivId || null;
+  const stampSeen = !!id;
   if (SOURCE && !fs.existsSync(SOURCE)) return { id: SOURCE, stampSeen };
   if (!id) {
     const page = await pdf.getPage(1);
@@ -286,12 +278,14 @@ function equationScore(doc, truth) {
     if (!queue.has(b.latex)) queue.set(b.latex, []);
     queue.get(b.latex).push(i);
   });
+  // Compared as the page sets them: the author's shorthand spelled out.
+  const spelled = new Map(expected.map((b) => [b.latex, match.expandMacros(b.latex, truth.macros || {})]));
   const pairs = [];
   for (const [block, texValue] of matched) {
     pairs.push({
       block,
       truth: queue.get(texValue).shift(),
-      agreement: match.characterAgreement(doc.blocks[block].raw || '', texValue),
+      agreement: match.characterAgreement(doc.blocks[block].raw || '', spelled.get(texValue)),
     });
   }
 
@@ -303,7 +297,7 @@ function equationScore(doc, truth) {
     detected++;
     if (matched.has(i)) return;
     const raw = b.raw || '';
-    if (expected.some((e) => match.characterContainment(raw, e.latex) >= 0.8)) fragments++;
+    if (expected.some((e) => match.characterContainment(raw, spelled.get(e.latex)) >= 0.8)) fragments++;
     else invented.push(i);
   });
   const claimed = new Set(pairs.map((p) => p.truth));

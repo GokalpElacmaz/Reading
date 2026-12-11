@@ -44,9 +44,19 @@ export function figureFile(docId: string, index: number): File {
   return new File(docDir(docId), `fig-${index}.jpg`);
 }
 
+export function equationCropFile(docId: string, key: string): File {
+  return new File(docDir(docId), `eq-${key}.png`);
+}
+
+export function equationCropMetaFile(docId: string, key: string): File {
+  return new File(docDir(docId), `eq-${key}.json`);
+}
+
 export function clearFigureCache(docId: string) {
   for (const entry of docDir(docId).list()) {
-    if (entry instanceof File && /^fig-\d+\.jpg$/.test(entry.name)) entry.delete();
+    if (entry instanceof File && (/^fig-\d+\.jpg$/.test(entry.name) || /^eq-[a-z0-9-]+\.(?:png|json)$/i.test(entry.name))) {
+      entry.delete();
+    }
   }
 }
 

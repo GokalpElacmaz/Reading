@@ -90,7 +90,7 @@ export const FIGURE_RENDER_PX = 1100;
  * injected from this constant at install time (`engineAssets.ts`), so the three
  * can no longer disagree.
  */
-export const LAYOUT_VERSION = 16;
+export const LAYOUT_VERSION = 17;
 
 export type ExtractedDoc = {
   /** Author macros from arXiv source, for typesetting matched equations. */
@@ -107,6 +107,9 @@ export type ExtractedDoc = {
   pageWidth: number;
   title: string | null;
   author: string | null;
+  /** The submission number from arXiv's margin stamp, read off the raw text
+   *  layer because the layout drops rotated margin text. */
+  arxivId?: string | null;
   pageCount: number;
   blocks: Block[];
   /** Cumulative character count at the start of each block. */

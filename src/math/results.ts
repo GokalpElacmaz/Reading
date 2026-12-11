@@ -2,6 +2,7 @@ import { characterAgreement } from '../arxiv/match';
 import type { Block, ExtractedDoc, InlineRun } from '../pdf/types';
 import { legacyRecognitionFile, recognitionFile, writeText } from '../storage/paths';
 import { fnv1a } from '../util/hash';
+import type { EquationVerification } from './ocr';
 
 /**
  * Recognitions outlive the layout they were made for. A layout is rebuilt
@@ -29,6 +30,7 @@ export type RecognitionResult = {
   confidence: number;
   verified: boolean;
   number: string | null;
+  verification?: EquationVerification;
 };
 
 /** Where a recognition was read from. */

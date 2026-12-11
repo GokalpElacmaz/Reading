@@ -1,4 +1,5 @@
 import { useFocusEffect, useRouter } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -12,12 +13,20 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { deleteDocument, listDocuments, searchText, type DocRow } from '../src/db';
+import {
+  deleteDocument,
+  listDocuments,
+  markFinished,
+  searchText,
+  type DocRow,
+} from '../src/db';
 import { useLibrary } from '../src/library/LibraryProvider';
 import { progressOf } from '../src/library/shelf';
 import { removeDoc } from '../src/storage/paths';
 import { fonts, useTheme } from '../src/theme';
 import { agoShort } from '../src/util/time';
+
+type Filter = 'all' | 'reading' | 'unread' | 'finished';
 
 /**
  * The escape hatch. The six on the home screen are not a prison — but you
@@ -30,6 +39,7 @@ export default function Library() {
   const library = useLibrary();
 
   const [docs, setDocs] = useState<DocRow[] | null>(null);
+  const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
   const [passages, setPassages] = useState<{ docId: string; block: number; snippet: string }[]>([]);
   const [searching, setSearching] = useState(false);
@@ -66,35 +76,108 @@ export default function Library() {
 
   const byId = useMemo(() => new Map((docs ?? []).map((d) => [d.id, d])), [docs]);
 
+  const counts = useMemo(() => {
+    const all = docs ?? [];
+    let reading = 0;
+    let unread = 0;
+    let finished = 0;
+    for (const d of all) {
+      if (d.finished_at != null || progressOf(d) >= 0.95) finished++;
+      else if (d.last_read_at != null || d.chars_read > 0) reading++;
+      else unread++;
+    }
+    return { all: all.length, reading, unread, finished };
+  }, [docs]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return docs ?? [];
-    return (docs ?? []).filter(
+    let list = docs ?? [];
+    if (!q) {
+      if (filter === 'finished') {
+        list = list.filter((d) => d.finished_at != null || progressOf(d) >= 0.95);
+      } else if (filter === 'reading') {
+        list = list.filter(
+          (d) => d.finished_at == null && progressOf(d) < 0.95 && (d.last_read_at != null || d.chars_read > 0)
+        );
+      } else if (filter === 'unread') {
+        list = list.filter((d) => d.finished_at == null && d.last_read_at == null && d.chars_read === 0);
+      }
+      return list;
+    }
+    return list.filter(
       (d) => d.title.toLowerCase().includes(q) || (d.author ?? '').toLowerCase().includes(q)
     );
-  }, [docs, query]);
+  }, [docs, filter, query]);
 
-  const confirmRemove = useCallback(
+  const openActions = useCallback(
     (doc: DocRow) => {
-      Alert.alert(doc.title, 'Remove this from your reading?', [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Remove',
-          style: 'destructive',
-          onPress: async () => {
-            await deleteDocument(doc.id);
-            removeDoc(doc.id);
-            library.refresh();
-            await load();
-          },
+      const isFinished = doc.finished_at != null;
+      const buttons: {
+        text: string;
+        style?: 'cancel' | 'destructive' | 'default';
+        onPress?: () => void;
+      }[] = [];
+
+      if (doc.status === 'failed') {
+        buttons.push({
+          text: 'Retry preparation',
+          onPress: () => library.retryDocument(doc.id),
+        });
+      }
+      buttons.push({
+        text: isFinished ? 'Reopen reading' : 'Mark as finished',
+        onPress: async () => {
+          await markFinished(doc.id, !isFinished);
+          library.refresh();
+          await load();
         },
-      ]);
+      });
+      buttons.push({
+        text: 'Remove',
+        style: 'destructive',
+        onPress: () => {
+          Alert.alert(doc.title, 'Remove this from your reading?', [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Remove',
+              style: 'destructive',
+              onPress: async () => {
+                await deleteDocument(doc.id);
+                removeDoc(doc.id);
+                library.refresh();
+                await load();
+              },
+            },
+          ]);
+        },
+      });
+      buttons.push({ text: 'Cancel', style: 'cancel' });
+
+      Alert.alert(doc.title, undefined, buttons);
     },
     [library, load]
   );
 
+  const highlightSnippet = (snippet: string, q: string) => {
+    const clean = q.trim();
+    if (clean.length < 2) return snippet;
+    const at = snippet.toLowerCase().indexOf(clean.toLowerCase());
+    if (at < 0) return snippet;
+    return (
+      <>
+        {snippet.slice(0, at)}
+        <Text style={{ color: theme.ink, backgroundColor: theme.accentSoft, fontWeight: '700' }}>
+          {snippet.slice(at, at + clean.length)}
+        </Text>
+        {snippet.slice(at + clean.length)}
+      </>
+    );
+  };
+
   return (
     <View style={[styles.root, { backgroundColor: theme.paper }]}>
+      <StatusBar style={theme.dark ? 'light' : 'dark'} />
+
       <View style={[styles.header, { paddingTop: insets.top + 8, borderBottomColor: theme.line }]}>
         <Pressable onPress={() => router.back()} hitSlop={12} style={styles.back}>
           <Text style={[styles.backIcon, { color: theme.inkSoft }]}>‹</Text>
@@ -102,17 +185,65 @@ export default function Library() {
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Search titles and text"
+          placeholder="Search titles, authors, and text"
           placeholderTextColor={theme.inkFaint}
           style={[styles.input, { color: theme.ink, backgroundColor: theme.raised, borderColor: theme.line }]}
           autoCorrect={false}
           clearButtonMode="while-editing"
           returnKeyType="search"
         />
+        <Pressable
+          onPress={() => router.push('/add')}
+          hitSlop={10}
+          style={styles.addBtn}
+          accessibilityLabel="Add reading"
+        >
+          <Text style={[styles.addIcon, { color: theme.ink }]}>+</Text>
+        </Pressable>
       </View>
 
+      {!query.trim() && (docs?.length ?? 0) > 0 ? (
+        <View style={[styles.filterBar, { borderBottomColor: theme.line }]}>
+          {(
+            [
+              ['all', `All (${counts.all})`],
+              ['reading', `Reading (${counts.reading})`],
+              ['unread', `Unread (${counts.unread})`],
+              ['finished', `Finished (${counts.finished})`],
+            ] as const
+          ).map(([id, label]) => {
+            const active = filter === id;
+            return (
+              <Pressable
+                key={id}
+                onPress={() => setFilter(id)}
+                style={[
+                  styles.filterPill,
+                  {
+                    backgroundColor: active ? theme.accentSoft : 'transparent',
+                    borderColor: active ? theme.accent : 'transparent',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.filterText,
+                    {
+                      color: active ? theme.accent : theme.inkFaint,
+                      fontWeight: active ? '600' : '400',
+                    },
+                  ]}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
       <ScrollView
-        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: insets.bottom + 40, paddingTop: 18 }}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: insets.bottom + 40, paddingTop: 14 }}
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
       >
@@ -123,33 +254,64 @@ export default function Library() {
         {filtered.map((d) => {
           const pct = Math.round(progressOf(d) * 100);
           const job = library.jobs[d.id];
+          const isFinished = d.finished_at != null;
+          const badge =
+            d.source_kind === 'tex' ? 'TeX' : d.status === 'original' ? 'Scan' : 'PDF';
+
           return (
             <Pressable
               key={d.id}
               onPress={() => router.push(`/read/${d.id}`)}
-              onLongPress={() => confirmRemove(d)}
-              delayLongPress={420}
-              style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.accentSoft }]}
+              onLongPress={() => openActions(d)}
+              delayLongPress={400}
+              style={({ pressed }) => [
+                styles.row,
+                { borderBottomColor: theme.line },
+                pressed && { backgroundColor: theme.accentSoft },
+              ]}
             >
-              <Text numberOfLines={2} style={[styles.rowTitle, { color: theme.ink, fontFamily: fonts.serif }]}>
-                {d.title}
-              </Text>
-              <Text style={[styles.rowMeta, { color: theme.inkFaint }]}>
-                {job?.phase === 'text' || job?.phase === 'source'
-                  ? job.phase === 'text'
-                    ? `preparing · page ${job.page}${job.total ? ` of ${job.total}` : ''}`
-                    : 'preparing source'
-                  : d.status === 'failed'
-                    ? 'could not be prepared'
-                    : [
-                        d.author,
-                        d.page_count ? `${d.page_count} pages` : null,
-                        pct > 0 ? `${pct}%` : null,
-                        d.last_read_at ? agoShort(d.last_read_at) : `saved ${agoShort(d.added_at)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-              </Text>
+              <View style={styles.rowMain}>
+                <Text
+                  numberOfLines={2}
+                  style={[
+                    styles.rowTitle,
+                    { color: isFinished ? theme.inkSoft : theme.ink, fontFamily: fonts.serif },
+                  ]}
+                >
+                  {isFinished ? '✓ ' : ''}
+                  {d.title}
+                </Text>
+                <View style={styles.rowMetaLine}>
+                  <View style={[styles.badge, { borderColor: theme.line }]}>
+                    <Text style={[styles.badgeText, { color: theme.inkFaint }]}>{badge}</Text>
+                  </View>
+                  <Text numberOfLines={1} style={[styles.rowMeta, { color: theme.inkFaint }]}>
+                    {job?.phase === 'text' || job?.phase === 'source'
+                      ? job.phase === 'text'
+                        ? `preparing · page ${job.page}${job.total ? ` of ${job.total}` : ''}`
+                        : 'preparing source'
+                      : d.status === 'failed'
+                        ? 'could not be prepared'
+                        : [
+                            d.author,
+                            d.page_count ? `${d.page_count}p` : null,
+                            pct > 0 ? `${pct}%` : null,
+                            d.last_read_at ? agoShort(d.last_read_at) : `saved ${agoShort(d.added_at)}`,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                  </Text>
+                </View>
+              </View>
+
+              <Pressable
+                onPress={() => openActions(d)}
+                hitSlop={10}
+                style={styles.moreBtn}
+                accessibilityLabel="Document actions"
+              >
+                <Text style={[styles.moreIcon, { color: theme.inkFaint }]}>⋯</Text>
+              </Pressable>
             </Pressable>
           );
         })}
@@ -172,7 +334,7 @@ export default function Library() {
                     {doc.title}
                   </Text>
                   <Text numberOfLines={3} style={[styles.hitText, { color: theme.inkSoft, fontFamily: fonts.serif }]}>
-                    {p.snippet}
+                    {highlightSnippet(p.snippet, query)}
                   </Text>
                 </Pressable>
               );
@@ -182,7 +344,11 @@ export default function Library() {
 
         {docs !== null && !filtered.length && !passages.length ? (
           <Text style={[styles.empty, { color: theme.inkFaint }]}>
-            {query ? 'Nothing matches that.' : 'Nothing saved yet.'}
+            {query
+              ? 'Nothing matches that.'
+              : filter === 'all'
+                ? 'Nothing saved yet.'
+                : `No ${filter} items right now.`}
           </Text>
         ) : null}
       </ScrollView>
@@ -202,6 +368,8 @@ const styles = StyleSheet.create({
   },
   back: { paddingHorizontal: 6, paddingVertical: 2 },
   backIcon: { fontSize: 28, lineHeight: 30 },
+  addBtn: { paddingHorizontal: 8, paddingVertical: 2 },
+  addIcon: { fontSize: 26, lineHeight: 28, fontWeight: '300' },
   input: {
     flex: 1,
     height: 38,
@@ -210,9 +378,43 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     fontSize: 15,
   },
-  row: { paddingVertical: 14, paddingHorizontal: 8, marginHorizontal: -8, borderRadius: 10, gap: 5 },
+  filterBar: {
+    flexDirection: 'row',
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    gap: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  filterPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  filterText: { fontSize: 12 },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: 8,
+    marginHorizontal: -8,
+    borderRadius: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  rowMain: { flex: 1, gap: 6 },
   rowTitle: { fontSize: 17, lineHeight: 23, fontWeight: '500' },
-  rowMeta: { fontSize: 12.5 },
+  rowMetaLine: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  badge: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  badgeText: { fontSize: 10, fontWeight: '600', letterSpacing: 0.4 },
+  rowMeta: { fontSize: 12.5, flex: 1 },
+  moreBtn: { paddingHorizontal: 6, paddingVertical: 8 },
+  moreIcon: { fontSize: 18 },
   passages: { marginTop: 26, gap: 4 },
   kicker: { fontSize: 10.5, letterSpacing: 1.5, fontWeight: '700', marginBottom: 8 },
   hit: { paddingVertical: 12, paddingHorizontal: 8, marginHorizontal: -8, borderRadius: 10, gap: 5 },

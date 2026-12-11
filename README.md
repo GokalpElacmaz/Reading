@@ -86,6 +86,20 @@ serves the author's original `.tex`. That is not something to recognise. It is
 the document. So when the source is there, **the entire reading view is built
 from it** and the PDF is only kept for the original-page view.
 
+A PDF shared in from Safari or Files is recognised by the stamp arXiv prints
+down its margin — `arXiv:2003.12291v3 [gr-qc] 18 Oct 2020`. That stamp is set
+rotated, so the layout discards it; the engine reads it off page one's raw
+text layer instead, before any extraction, and only in the stamp's own shape.
+An abstract that says "as argued in [arXiv:1206.4916]" names somebody else's
+paper, and taking it for this one replaced the whole document with the one it
+cited. Across 569 PDFs on one laptop the stamp is read on all 61 that carry
+one, and no other PDF is given an arXiv number.
+
+The source is downloaded with a 40 MB cap and read as a stream: a submission
+is mostly figures, so every entry that is not `.tex`, `.bbl`, `.sty` or `.cls`
+is decompressed a chunk at a time and dropped rather than held in memory. A
+submission over the cap is read from its PDF instead.
+
 `src/tex/` does the conversion — source files in, the same `ExtractedDoc` the
 pdf.js engine produces out, so the reader, search, re-entry and progress all
 work unchanged:
@@ -100,13 +114,24 @@ work unchanged:
   correctly. Bodies written in TeX primitives KaTeX cannot execute
   (`\ifmmode…\else…\fi` is everywhere in house style files) are resolved to
   their maths branch. Definitions that abbreviate a whole environment —
-  `\be … \ee` — are rewritten before the walk, because `\be` only opens an
-  equation when the author said it did.
+  `\be … \ee`, or `\be{eq:label}` from `\newcommand{\be}[1]{\begin{equation}\label{#1}}`
+  — are rewritten before the walk, because `\be` only opens an equation when
+  the author said it did. Even `\begin{document}` can be shorthand in older
+  papers. Shorthand that wraps a reference (`\def\eq#1{Eq.~(\ref{#1})}`) is
+  expanded in prose too, and no-argument shorthand is spelled out in the plain
+  text search and re-entry quote, so `\cD'(\bbR^n)` reads `D'(ℝⁿ)` there.
 - **Structure.** Sections become headings, `itemize` becomes lists, `verbatim`
   keeps its line breaks, theorems open with what they are, tables are set as
   KaTeX `array`s, and figures contribute their caption (the picture itself is
   an EPS or a PDF in the tarball, which the reader cannot draw — its page is one
-  tap away).
+  tap away). A title set by hand — `{\LARGE\bf …}`, a run of `\centerline`,
+  a `\section*` in a centred block — is still the title.
+- **Numbers.** Sections, figures, tables and theorems are numbered the way
+  LaTeX numbers them: `2.1` in an article and `II A` in revtex, letters after
+  `\appendix`, a figure only once it has a caption, and theorem counters as
+  the paper's own `\newtheorem` lines share them. A `\label` names whatever
+  was numbered last, as in LaTeX, so "see Sec. 3", "Fig. 2" and "Lemma 4.1"
+  print the numbers on the page rather than the label's key.
 - **Prose.** Accents, dashes, quotes and ties are decoded to real characters.
   `\cite` becomes the number the bibliography gives it. `\eqref` becomes the
   equation's printed number, resolved after the whole document is read, since
@@ -297,11 +322,23 @@ The pipeline, per document:
    running on in words, where a display is set in from it. And a region holding
    four characters is not an equation; it is a glyph the equation above it shed,
    and its pixels are already inside that equation's own picture.
+
+   One display is one picture. A formula set across both columns of a
+   two-column paper (revtex's `widetext`) is cut at the gutter and between its
+   rows like any other line, and used to arrive as a left half, a right half
+   and rows whose frames overlap — eight requests to the recogniser, each for
+   part of a formula. Frames that cover the same ink are joined into the frame
+   round all of it, unless each prints its own equation number.
 10. **Code** keeps its line breaks, and its indentation is rebuilt from the x
    positions — leading whitespace never survives text extraction.
-11. **Scans** — if there is no usable text layer, the document is marked and opens
+11. **References** start at a "References" head, or — APS journals print
+   none — where a numbered list `[1] … [2] … [3]` begins, the last such list
+   in the document so that a book's chapter bibliographies cannot end its
+   progress early. Inside it, each entry is one block: entries that shared a
+   line are split and lines of one entry that became paragraphs are joined.
+12. **Scans** — if there is no usable text layer, the document is marked and opens
    directly in the original-page view. Hybrid, not all-or-nothing.
-12. **Scanned books that carry somebody else's OCR** are the hard middle case,
+13. **Scanned books that carry somebody else's OCR** are the hard middle case,
    and they are half of a real reading list: a chapter of statistical mechanics
    where every glyph claims to be Times-Roman and the text layer reads "T seP ^
    eßHs (2.2)". There is no maths font to find equations by, so none were found
@@ -344,6 +381,13 @@ analysis — 1990s plain TeX through 2024 LaTeX:
 
 ```
 all papers: display 417/417 (100.0%) · inline 1526/1533
+```
+
+Over fifteen more papers from a physics reading list, after the macro and
+shorthand fixes in `docs/conversion-improvements.md`:
+
+```
+all papers: display 955/955 (100.0%) · inline 1265/1270
 ```
 
 The PDF half had no such number, which is why it was the half that was broken.
@@ -406,10 +450,10 @@ npx expo run:ios
 ### Recognising equations in a PDF that has no source (optional)
 
 Only documents that arrived without their LaTeX need this; an arXiv paper with
-source never touches it. `server/local_math_ocr.py` runs the two stages
-described under [Equations](#equations) — UniMERNet transcribes, Claude checks
-the transcription against the same image — behind one provider-neutral
-endpoint. Point the app at it:
+source never touches it. `server/local_math_ocr.py` runs UniMERNet and local
+syntax/image checks behind one provider-neutral endpoint. An optional vision
+model checks crop integrity against the full page before recognition, then
+checks the transcription and its context. Point the app at it:
 
 ```bash
 EXPO_PUBLIC_MATH_OCR_URL=http://YOUR_MAC_LAN_IP:8000/v1/equation npm start
@@ -435,6 +479,52 @@ Starting Expo alone does not start recognition.
 
 For the optional Claude checking stage, run `ANTHROPIC_API_KEY=sk-ant-… npm run ocr`
 instead. The key lives on the server and never ships in the app.
+
+For a separately hosted Qwen3-VL vision model, configure its chat-completions
+endpoint instead. This takes precedence over the Claude page verifier:
+
+```bash
+MATH_VISION_URL=http://127.0.0.1:8001/v1/chat/completions \
+MATH_VISION_MODEL=Qwen/Qwen3-VL-4B-Instruct npm run ocr
+```
+
+The vision server must already be running and support multiple images. For
+example, on a machine supported by vLLM, serve it in a separate environment:
+
+```bash
+vllm serve Qwen/Qwen3-VL-4B-Instruct --port 8001 --limit-mm-per-prompt '{"image":3}'
+```
+
+See the
+[Qwen model card](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct) and
+[vLLM multimodal documentation](https://docs.vllm.ai/en/latest/features/multimodal_inputs/).
+This project does not install or download that model automatically. Use
+`MATH_VISION_API_KEY` if the endpoint requires a bearer token; keep it server-side.
+
+`GET /health` advertises `pageVerifier` when enabled. The app then supplies the
+full page, normalized crop rectangle, and bounded preceding/following text.
+The page image is reused for equations on the same page. Both background
+recognition and manual rechecks use this path:
+
+1. The vision model checks crop completeness, extra content, and target identity.
+   A rejected crop can request one nearby corrected rectangle; the app renders
+   it from the PDF and checks it again before OCR. Old crop glyphs are discarded.
+2. UniMERNet reads the equation. KaTeX checks syntax and the existing renderer
+   produces a comparison image.
+3. The vision model compares the original crop with the rendered candidate,
+   checking transcription separately from context. One image-grounded correction
+   is allowed, and it must pass syntax, rendering, and a fresh vision check.
+4. A contextual inconsistency leaves the result unverified; it never rewrites
+   the author's equation. Unknown context is recorded as unknown and does not
+   prevent accepting a visually verified transcription.
+
+Explicit crop or transcription failures cannot be overridden by local OCR
+consensus. Timeouts and malformed model replies remain retryable. After the
+retry budget is exhausted, the reader keeps its existing unverified fallback.
+Separate decisions, reasons, model name, and correction history are stored with
+the recognition, without persisting page images. Confidence values are model
+judgments, not calibrated probabilities. Existing verified cache entries are
+preserved; manually recheck an equation to apply the new verifier to it.
 
 `GET /health` reports which model is doing each stage, and the corroboration
 threshold. Without a key the service still answers, and a reading that KaTeX
@@ -466,11 +556,26 @@ The environment and checkpoints live in the ignored `.venv-math/` and
 (set `UNIMERNET_CONFIG=server/unimernet_tiny.yaml`) about 441 MB. Both run on
 CPU, Apple Silicon MPS or CUDA.
 
-The proxy contract is deliberately provider-neutral: it receives
-`{ image: "data:image/jpeg;base64,…", mimeType: "image/jpeg" }` and returns
-`{ latex, confidence, verified }`. Results below 0.86 confidence are discarded,
+The proxy contract is deliberately provider-neutral. Its base request is
+`{ image: "data:image/jpeg;base64,…", mimeType: "image/jpeg" }`. When
+`pageVerifier` is advertised, callers must also supply `pageImage`, `cropRect`
+(`x`, `y`, `w`, `h`, normalized to the full page), and optionally
+`precedingText`, `followingText`, and `cropAttempt` (0 or 1).
+It returns `{ latex, confidence, verified }`, plus `verification` with separate
+checks and an action (`accept`, `recrop`, `review`, or `retry`). `recrop` includes
+`retryRect`; resend the corrected crop once with `cropAttempt: 1`.
+Results below 0.86 confidence are discarded,
 and KaTeX is the final syntax gate — an equation it cannot parse falls back to
 the characters the page set rather than to a plausible-looking wrong formula.
+
+Regression checks for the page-aware path (replayed model decisions, real local
+equation rendering; no API key or model download required):
+
+```bash
+npm run typecheck
+npm run verify:page-recognition
+NO_ALBUMENTATIONS_UPDATE=1 .venv-math/bin/python -B -m unittest discover -s server -p 'test_page_verify.py' -v
+```
 
 Two things about this machine specifically:
 

@@ -1,0 +1,14 @@
+[
+  {"id":"energy","latex":"E=mc^2+\\Delta E","wrong":"E=mc^2-\\Delta E","before":"The total energy includes a positive correction to the rest energy.","after":"The correction is denoted by delta E."},
+  {"id":"fraction","latex":"f(x)=\\frac{x^2+1}{x-1}","wrong":"f(x)=\\frac{x^2+1}{x+1}","before":"Consider a rational function with a pole at one.","after":"The numerator is positive for real x."},
+  {"id":"integral","latex":"I=\\int_0^1\\frac{x^2}{1+x}\\,dx","wrong":"I=\\int_0^1\\frac{x}{1+x}\\,dx","before":"We integrate the following rational function over the unit interval.","after":"The denominator does not vanish on this interval."},
+  {"id":"sum","latex":"\\sum_{n=1}^{\\infty}\\frac{1}{n^2}=\\frac{\\pi^2}{6}","wrong":"\\sum_{n=1}^{\\infty}\\frac{1}{n^2}=\\frac{\\pi^2}{8}","before":"The reciprocal squares have a finite sum.","after":"This is the value of the series."},
+  {"id":"derivative","latex":"\\frac{\\partial u}{\\partial t}=\\alpha\\frac{\\partial^2 u}{\\partial x^2}","wrong":"\\frac{\\partial u}{\\partial t}=\\alpha\\frac{\\partial u}{\\partial x}","before":"The temperature evolves according to the one-dimensional heat equation.","after":"The coefficient alpha is positive."},
+  {"id":"matrix","latex":"A=\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}","wrong":"A=\\begin{pmatrix}a&c\\\\b&d\\end{pmatrix}","before":"Let A be a two by two matrix.","after":"Its four entries are independent scalars."},
+  {"id":"greek","latex":"\\varphi=\\phi+\\varepsilon","wrong":"\\phi=\\phi+\\epsilon","before":"We distinguish two angular variables and a small displacement.","after":"The displacement is added to the reference angle."},
+  {"id":"scripts","latex":"T^{i}_{j}=a_i b^j","wrong":"T_{i}^{j}=a_i b^j","before":"Define the indexed quantity by the following product.","after":"The placement of each index is part of this definition."},
+  {"id":"radical","latex":"x=\\frac{-b+\\sqrt{b^2-4ac}}{2a}","wrong":"x=\\frac{-b+\\sqrt{b^2+4ac}}{2a}","before":"One root of the quadratic equation is given below.","after":"Assume the leading coefficient is nonzero."},
+  {"id":"accents","latex":"\\hat{p}=\\bar{p}+p'","wrong":"\\hat{p}=\\bar{p}+p","before":"The estimated value is written as a mean plus a fluctuation.","after":"A prime marks the fluctuation."},
+  {"id":"aligned","latex":"\\begin{aligned}a+b&=c\\\\a-b&=d\\end{aligned}","wrong":"\\begin{aligned}a+b&=c\\\\a+b&=d\\end{aligned}","before":"The two variables satisfy the following system.","after":"Adding the two rows eliminates b."},
+  {"id":"limit","latex":"\\lim_{x\\to0}\\frac{\\sin x}{x}=1","wrong":"\\lim_{x\\to0}\\frac{\\sin x}{x}=0","before":"The following standard limit holds when angles are in radians.","after":"The ratio approaches a finite value at the origin."}
+]

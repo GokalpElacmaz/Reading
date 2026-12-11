@@ -24,11 +24,14 @@ export function OriginalPage({
   docId,
   page,
   pageCount,
+  onSyncReader,
   onClose,
 }: {
   docId: string;
   page: number;
   pageCount: number;
+  /** Sync the reflowed reader to whichever page the user navigated to here. */
+  onSyncReader?: (page: number) => void;
   onClose: () => void;
 }) {
   const theme = useTheme();
@@ -121,22 +124,60 @@ export function OriginalPage({
         </ScrollView>
 
         <View style={[styles.footer, { paddingBottom: insets.bottom + 12 }]}>
-          <Pressable
-            onPress={() => setCurrent((p) => Math.max(1, p - 1))}
-            disabled={current <= 1}
-            hitSlop={10}
-            style={styles.step}
-          >
-            <Text style={[styles.stepText, current <= 1 && styles.stepDisabled]}>‹ Previous</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setCurrent((p) => Math.min(pageCount, p + 1))}
-            disabled={current >= pageCount}
-            hitSlop={10}
-            style={styles.step}
-          >
-            <Text style={[styles.stepText, current >= pageCount && styles.stepDisabled]}>Next ›</Text>
-          </Pressable>
+          <View style={styles.stepGroup}>
+            {pageCount > 15 ? (
+              <Pressable
+                onPress={() => setCurrent((p) => Math.max(1, p - 5))}
+                disabled={current <= 1}
+                hitSlop={8}
+                style={styles.step}
+              >
+                <Text style={[styles.stepSub, current <= 1 && styles.stepDisabled]}>« 5</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              onPress={() => setCurrent((p) => Math.max(1, p - 1))}
+              disabled={current <= 1}
+              hitSlop={10}
+              style={styles.step}
+            >
+              <Text style={[styles.stepText, current <= 1 && styles.stepDisabled]}>‹ Prev</Text>
+            </Pressable>
+          </View>
+
+          {onSyncReader && current !== page ? (
+            <Pressable
+              onPress={() => {
+                onSyncReader(current);
+                onClose();
+              }}
+              hitSlop={8}
+              style={styles.syncPill}
+            >
+              <Text style={styles.syncText}>Read p. {current}</Text>
+            </Pressable>
+          ) : null}
+
+          <View style={styles.stepGroup}>
+            <Pressable
+              onPress={() => setCurrent((p) => Math.min(pageCount, p + 1))}
+              disabled={current >= pageCount}
+              hitSlop={10}
+              style={styles.step}
+            >
+              <Text style={[styles.stepText, current >= pageCount && styles.stepDisabled]}>Next ›</Text>
+            </Pressable>
+            {pageCount > 15 ? (
+              <Pressable
+                onPress={() => setCurrent((p) => Math.min(pageCount, p + 5))}
+                disabled={current >= pageCount}
+                hitSlop={8}
+                style={styles.step}
+              >
+                <Text style={[styles.stepSub, current >= pageCount && styles.stepDisabled]}>5 »</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       </View>
     </Modal>
@@ -160,11 +201,21 @@ const styles = StyleSheet.create({
   hint: { color: '#8E877C', fontSize: 13 },
   footer: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 24,
+    paddingHorizontal: 18,
     paddingTop: 12,
   },
+  stepGroup: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   step: { paddingVertical: 6, paddingHorizontal: 8 },
   stepText: { color: '#EEE8DD', fontSize: 15 },
+  stepSub: { color: '#B9B1A5', fontSize: 13 },
   stepDisabled: { color: '#5A544C' },
+  syncPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: 'rgba(208, 138, 87, 0.22)',
+  },
+  syncText: { color: '#F0B68A', fontSize: 13, fontWeight: '600' },
 });
