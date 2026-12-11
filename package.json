@@ -48,7 +48,8 @@
     "verify:page-recognition": "node tools/verify-page-recognition.js",
     "verify:tex": "node tools/verify-tex.js",
     "verify:math": "node tools/verify-math.js",
-    "verify:truth": "node tools/verify-truth.js"
+    "verify:truth": "node tools/verify-truth.js",
+    "verify:corpus": "node tools/verify-corpus.js"
   },
   "private": true
 }

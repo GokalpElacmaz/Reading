@@ -90,7 +90,7 @@ export const FIGURE_RENDER_PX = 1100;
  * injected from this constant at install time (`engineAssets.ts`), so the three
  * can no longer disagree.
  */
-export const LAYOUT_VERSION = 17;
+export const LAYOUT_VERSION = 18;
 
 export type ExtractedDoc = {
   /** Author macros from arXiv source, for typesetting matched equations. */
