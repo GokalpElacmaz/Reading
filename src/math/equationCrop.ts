@@ -17,7 +17,9 @@ export type CachedEquationCrop = {
 
 type Rect = { x: number; y: number; w: number; h: number };
 type Tint = { bg: string; fg: string };
+export type EquationCropMask = { seed?: Rect; forbid?: Rect[] };
 
+const CROP_ALGO_VERSION = 2;
 const memoryCache = new Map<string, CachedEquationCrop>();
 const inflight = new Map<string, Promise<CachedEquationCrop | null>>();
 
@@ -25,10 +27,15 @@ export function equationCropKey(
   page: number,
   rect: Rect,
   tint: Tint,
-  targetPx: number
+  targetPx: number,
+  mask?: EquationCropMask
 ): string {
   const q = (n: number) => Math.round(n * 10000);
-  const raw = `${page}:${q(rect.x)}:${q(rect.y)}:${q(rect.w)}:${q(rect.h)}:${targetPx}:${tint.bg}:${tint.fg}`;
+  const seedSig = mask?.seed
+    ? `:s${q(mask.seed.x)},${q(mask.seed.y)},${q(mask.seed.w)},${q(mask.seed.h)}`
+    : '';
+  const forbidSig = mask?.forbid?.length ? `:f${mask.forbid.length}` : '';
+  const raw = `v${CROP_ALGO_VERSION}:${page}:${q(rect.x)}:${q(rect.y)}:${q(rect.w)}:${q(rect.h)}:${targetPx}:${tint.bg}:${tint.fg}${seedSig}${forbidSig}`;
   return fnv1a(raw);
 }
 
@@ -38,9 +45,10 @@ export function getCachedEquationCrop(
   page: number,
   rect: Rect,
   tint: Tint,
-  targetPx = 1280
+  targetPx = 1280,
+  mask?: EquationCropMask
 ): CachedEquationCrop | null {
-  const key = equationCropKey(page, rect, tint, targetPx);
+  const key = equationCropKey(page, rect, tint, targetPx, mask);
   const fullKey = `${docId}:${key}`;
   const hit = memoryCache.get(fullKey);
   if (hit) return hit;
@@ -76,21 +84,22 @@ export function loadEquationCrop(
   page: number,
   rect: Rect,
   tint: Tint,
-  targetPx = 1280
+  targetPx = 1280,
+  mask?: EquationCropMask
 ): Promise<CachedEquationCrop | null> {
   if (!sourceFile(docId).exists) return Promise.resolve(null);
 
-  const cached = getCachedEquationCrop(docId, page, rect, tint, targetPx);
+  const cached = getCachedEquationCrop(docId, page, rect, tint, targetPx, mask);
   if (cached) return Promise.resolve(cached);
 
-  const key = equationCropKey(page, rect, tint, targetPx);
+  const key = equationCropKey(page, rect, tint, targetPx, mask);
   const fullKey = `${docId}:${key}`;
   const running = inflight.get(fullKey);
   if (running) return running;
 
   const task = (async (): Promise<CachedEquationCrop | null> => {
     try {
-      const out = await engine.renderEquationCrop(docId, page, rect, targetPx, tint);
+      const out = await engine.renderEquationCrop(docId, page, rect, targetPx, tint, mask);
       if (!out.base64 || out.w <= 0 || out.h <= 0 || out.scale <= 0) return null;
       const img = equationCropFile(docId, key);
       const meta = equationCropMetaFile(docId, key);

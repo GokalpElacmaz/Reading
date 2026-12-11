@@ -66,8 +66,16 @@ export function EquationInspector({
     [theme.ink, theme.raised]
   );
 
+  const mask = useMemo(
+    () =>
+      block.seed || block.forbid?.length
+        ? { seed: block.seed, forbid: block.forbid }
+        : undefined,
+    [block.forbid, block.seed]
+  );
+
   const [crop, setCrop] = useState<CachedEquationCrop | null>(() =>
-    block.r ? getCachedEquationCrop(docId, block.p, block.r, tint, 1800) : null
+    block.r ? getCachedEquationCrop(docId, block.p, block.r, tint, 1800, mask) : null
   );
   const [loadingCrop, setLoadingCrop] = useState(canCrop && !crop);
   const [rechecking, setRechecking] = useState(false);
@@ -76,7 +84,7 @@ export function EquationInspector({
 
   useEffect(() => {
     if (!canCrop || !block.r) return;
-    const hit = getCachedEquationCrop(docId, block.p, block.r, tint, 1800);
+    const hit = getCachedEquationCrop(docId, block.p, block.r, tint, 1800, mask);
     if (hit) {
       setCrop(hit);
       setLoadingCrop(false);
@@ -84,7 +92,7 @@ export function EquationInspector({
     }
     let cancelled = false;
     setLoadingCrop(true);
-    void loadEquationCrop(engine, docId, block.p, block.r, tint, 1800)
+    void loadEquationCrop(engine, docId, block.p, block.r, tint, 1800, mask)
       .then((res) => {
         if (!cancelled && res) setCrop(res);
       })
@@ -94,7 +102,7 @@ export function EquationInspector({
     return () => {
       cancelled = true;
     };
-  }, [block.p, block.r, canCrop, docId, engine, tint]);
+  }, [block.p, block.r, canCrop, docId, engine, mask, tint]);
 
   const handleRecheck = async () => {
     if (!onRecheck || rechecking) return;

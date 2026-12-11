@@ -63,7 +63,11 @@ export type PdfEngineApi = {
     page: number,
     rect: { x: number; y: number; w: number; h: number },
     targetPx: number,
-    tint: { bg: string; fg: string }
+    tint: { bg: string; fg: string },
+    mask?: {
+      seed?: { x: number; y: number; w: number; h: number };
+      forbid?: Array<{ x: number; y: number; w: number; h: number }>;
+    }
   ): Promise<EquationCropResult>;
   renderPage(docId: string, page: number, targetPx: number): Promise<string>;
 };
@@ -299,15 +303,17 @@ export function PdfEngineProvider({ children }: { children: React.ReactNode }) {
           );
           return payload;
         }),
-      renderEquationCrop: (docId, page, rect, targetPx, tint) =>
+      renderEquationCrop: (docId, page, rect, targetPx, tint, mask) =>
         enqueue(async () => {
           await ensureOpen(docId);
+          const seedArg = mask?.seed ? JSON.stringify(mask.seed) : 'null';
+          const forbidArg = mask?.forbid?.length ? JSON.stringify(mask.forbid) : 'null';
           const { payload, info } = await call(
             'equation crop',
             (id) =>
               `window.RE.region(${id},${page},${rect.x},${rect.y},${rect.w},${rect.h},${Math.round(
                 targetPx
-              )},1,1,0.08,"png",${JSON.stringify(tint.bg)},${JSON.stringify(tint.fg)})`
+              )},1,1,0.08,"png",${JSON.stringify(tint.bg)},${JSON.stringify(tint.fg)},${seedArg},${forbidArg})`
           );
           return {
             base64: payload,

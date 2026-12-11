@@ -17,9 +17,19 @@
  */
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const { createCanvas } = require('@napi-rs/canvas');
 
 const engine = require('./lib/engine');
+
+// Load the real bundled KaTeX to validate every emitted inline `run.latex`.
+let katex = null;
+try {
+  const katexSrc = fs.readFileSync(path.join(__dirname, '..', 'assets', 'katex', 'katex.min.txt'), 'utf8');
+  const box = { module: { exports: {} }, exports: {} };
+  vm.runInNewContext(katexSrc, box);
+  katex = box.module.exports && box.module.exports.renderToString ? box.module.exports : box.katex;
+} catch {}
 
 const args = process.argv.slice(2);
 const VALUED = ['--json', '--compare', '--crops', '--sheet', '--limit'];
@@ -72,7 +82,7 @@ const BAD_TITLE_RE = /^(?:physical review|phys\.?\s*rev\.?|journal of|proceeding
 const RUNNING_FURNITURE_RE = /(?:downloaded from|all rights reserved|copyright\s*©|©\s*\d{4}|^page\s+\d+\b|^\d+\s+of\s+\d+$|^phys\.?\s*rev\.?\s*[a-z]?\s+\d|^prl\s+\d|^proc\.?\s*r\.?\s*soc\.?)/i;
 
 const ACCENT_LEAK_RE = /[¨´ˆ˜¸˚ˇ¯˘˙˝]\s?[A-Za-zıȷ]|[A-Za-z][¨´ˆ˜¸˚ˇ¯˘˙˝](?![A-Za-zıȷ])/;
-const HYPHEN_LEAK_RE = /[a-z]{3,}-\s+[a-z]{3,}/g;
+const HYPHEN_LEAK_RE = /[a-z]{3,}-\s+(?!(?:and|or|to|nor|but|vs|versus|through|thru)\b)[a-z]{3,}/g;
 const GARBAGE_CHAR_RE = /[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f]/g;
 const EQ_NUM_ONLY_RE = /^\s*(?:\(\s*\d+(?:\.\d+)?[a-z]?\s*\)|\[\s*\d+(?:\.\d+)?\s*\])\s*$/;
 
@@ -104,7 +114,7 @@ function rectIou(a, b) {
  *  - excessive height (likely swallowed surrounding prose)
  */
 async function auditEquationCrop(pdf, block) {
-  // Run the real trimmed + tinted + whitespace-valley render path used by the app
+  // Run the real trimmed + tinted + contour-masked render path used by the app
   const tinted = await engine.Layout.renderRegion(pdf, {
     page: block.p,
     x: block.r.x,
@@ -117,6 +127,8 @@ async function auditEquationCrop(pdf, block) {
     padRatio: 0.08,
     format: 'png',
     tint: { bg: '#FBF9F5', fg: '#1A1714' },
+    seed: block.seed || null,
+    forbid: block.forbid || null,
     createCanvas,
   });
 
@@ -214,17 +226,41 @@ async function auditPdf(file) {
     let eqNumOrphans = 0;
     let eqFragOrphans = 0;
     let furnitureLeaks = 0;
+    let pageNumLeaks = 0;
     let accentLeaks = 0;
     let hyphenLeaks = 0;
     let garbageChars = 0;
     let weldedLines = 0;
     let suspiciousProseMath = 0;
+    let richInlineRuns = 0;
+    let katexErrors = 0;
     const sampleIssues = [];
 
     for (let i = 0; i < body.length; i++) {
       const b = body[i];
       const s = (b.s || '').trim();
       if (!s) continue;
+
+      if (b.runs && katex) {
+        for (const run of b.runs) {
+          if (run.t === 'math' && run.latex) {
+            richInlineRuns++;
+            try {
+              katex.renderToString(run.latex, { displayMode: false, throwOnError: true, strict: 'ignore' });
+            } catch (err) {
+              katexErrors++;
+              if (sampleIssues.length < 12) {
+                sampleIssues.push(`katexErr p${b.p}: ${run.latex.slice(0, 50)} (${String(err.message).slice(0, 40)})`);
+              }
+            }
+          }
+        }
+      }
+
+      if ((b.t === 'p' || /^h[123]$/.test(b.t)) && /^\s*[-–—|]?\s*\d{1,4}\s*[-–—|]?\s*$/.test(s)) {
+        pageNumLeaks++;
+        if (sampleIssues.length < 12) sampleIssues.push(`pageNum p${b.p} [${b.t}]: "${s}"`);
+      }
 
       if (RUNNING_FURNITURE_RE.test(s) && s.length < 140) {
         furnitureLeaks++;
@@ -330,6 +366,9 @@ async function auditPdf(file) {
         try {
           cropResults.push(await auditEquationCrop(pdf, m));
         } catch (e) {
+          // @napi-rs/canvas lacks Path2D support for legacy pdf.js Type3 outline fonts;
+          // skip those Node-only font errors instead of counting false BLANK crops.
+          if (/Value is none of these types|drawOutline/i.test(String(e?.message ?? ''))) continue;
           cropResults.push({ page: m.p, raw: m.raw || '', blank: true, clipped: false, error: e.message });
         }
       }
@@ -399,7 +438,12 @@ async function auditPdf(file) {
       structure: {
         badHeads: badHeads.length,
         furnitureLeaks,
+        pageNumLeaks,
         tinyFigs: tinyFigs.length,
+      },
+      inline: {
+        richInlineRuns,
+        katexErrors,
       },
       equations: {
         total: maths.length,
@@ -496,10 +540,13 @@ function aggregate(results) {
     badTitle: sum((r) => (r.scanned ? 0 : r.badTitle ? 1 : 0)),
     brokenContinuations: sum((r) => r.prose.brokenContinuations),
     furnitureLeaks: sum((r) => r.structure.furnitureLeaks),
+    pageNumLeaks: sum((r) => r.structure.pageNumLeaks || 0),
     badHeads: sum((r) => r.structure.badHeads),
     tinyFigs: sum((r) => r.structure.tinyFigs),
     accentLeaks: sum((r) => r.prose.accentLeaks),
     hyphenLeaks: sum((r) => r.prose.hyphenLeaks),
+    richInlineRuns: sum((r) => r.inline?.richInlineRuns || 0),
+    katexErrors: sum((r) => r.inline?.katexErrors || 0),
     eqTotal: sum((r) => r.equations.total),
     eqNumOrphans: sum((r) => r.equations.eqNumOrphans),
     eqFragOrphans: sum((r) => r.equations.eqFragOrphans),

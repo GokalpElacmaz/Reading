@@ -49,6 +49,10 @@ export type Block = {
    * tables, display equations — comes through here.
    */
   r?: { x: number; y: number; w: number; h: number };
+  /** Tight glyph-seed box of a `math` block for connected-component contour selection. */
+  seed?: { x: number; y: number; w: number; h: number };
+  /** Neighbouring prose/column line boxes excluded during contour masking of `math` blocks. */
+  forbid?: Array<{ x: number; y: number; w: number; h: number }>;
   /** For `figure` blocks: aspect ratio (w/h) so the reader can reserve space. */
   a?: number;
   /** Set on the block that begins the references/bibliography tail. */
@@ -90,7 +94,7 @@ export const FIGURE_RENDER_PX = 1100;
  * injected from this constant at install time (`engineAssets.ts`), so the three
  * can no longer disagree.
  */
-export const LAYOUT_VERSION = 18;
+export const LAYOUT_VERSION = 19;
 
 export type ExtractedDoc = {
   /** Author macros from arXiv source, for typesetting matched equations. */

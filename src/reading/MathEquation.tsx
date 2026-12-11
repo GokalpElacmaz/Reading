@@ -158,9 +158,17 @@ export function MathEquation(props: {
     canCrop && (props.preferCrop || !activeLatex || failed)
   );
 
+  const mask = useMemo(
+    () =>
+      props.block.seed || props.block.forbid?.length
+        ? { seed: props.block.seed, forbid: props.block.forbid }
+        : undefined,
+    [props.block.forbid, props.block.seed]
+  );
+
   const [crop, setCrop] = useState<CachedEquationCrop | null>(() =>
     props.block.r
-      ? getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint)
+      ? getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint, 1280, mask)
       : null
   );
 
@@ -195,19 +203,19 @@ export function MathEquation(props: {
   // Lazy on-demand paper-matched crop render for PDF equations.
   useEffect(() => {
     if (!useCrop || !props.block.r) return;
-    const cached = getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint);
+    const cached = getCachedEquationCrop(props.docId, props.block.p, props.block.r, tint, 1280, mask);
     if (cached) {
       setCrop(cached);
       return;
     }
     let cancelled = false;
-    void loadEquationCrop(engine, props.docId, props.block.p, props.block.r, tint).then((res) => {
+    void loadEquationCrop(engine, props.docId, props.block.p, props.block.r, tint, 1280, mask).then((res) => {
       if (!cancelled && res) setCrop(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [engine, props.block.p, props.block.r, props.docId, tint, useCrop]);
+  }, [engine, mask, props.block.p, props.block.r, props.docId, tint, useCrop]);
 
   useEffect(() => {
     if (useCrop || !loaded || !tagged.body) return;
@@ -260,7 +268,7 @@ export function MathEquation(props: {
     const ptH = crop.h / crop.scale;
     const bodyPt = Math.max(7, props.bodySize || 10);
     // Match surrounding prose scale with a touch of breathing room for subscripts.
-    const mag = (props.fontSize / bodyPt) * 1.06;
+    const mag = (props.fontSize / bodyPt) * 1.04;
     const maxHeight = Math.max(460, props.width * 1.45);
     let displayW = Math.max(24, Math.round(ptW * mag));
     let displayH = Math.max(22, Math.round(ptH * mag));
@@ -270,44 +278,62 @@ export function MathEquation(props: {
       displayW = Math.max(24, Math.round(displayW * ratio));
     }
 
-    const cropOverflows = displayW > props.width - 4;
-    const cropContentW = cropOverflows ? displayW + 24 : props.width;
+    // Fit moderately wide equations (up to 1.48x column width) smoothly into
+    // the reading column so phone readers see the entire formula — brackets,
+    // roots, and equation number — without any right-edge cutoff. Only scroll
+    // genuinely ultra-wide equations, and show a subtle swipe hint.
+    const availW = Math.max(120, props.width - 4);
+    if (displayW > availW && displayW <= availW * 1.48) {
+      const fit = availW / displayW;
+      displayW = Math.round(availW);
+      displayH = Math.max(20, Math.round(displayH * fit));
+    } else if (displayW > availW * 1.48) {
+      const gentle = 0.86;
+      displayW = Math.round(displayW * gentle);
+      displayH = Math.max(22, Math.round(displayH * gentle));
+    }
+
+    const cropOverflows = displayW > availW + 2;
+    const cropContentW = cropOverflows ? displayW + 28 : props.width;
 
     return (
       <View style={[styles.cropWrap, { width: props.width }]}>
         {cropOverflows ? (
-          <ScrollView
-            horizontal
-            bounces={false}
-            alwaysBounceHorizontal={false}
-            directionalLockEnabled
-            nestedScrollEnabled
-            showsHorizontalScrollIndicator
-            style={{ width: props.width }}
-            contentContainerStyle={{
-              width: cropContentW,
-              paddingVertical: 6,
-              paddingRight: 20,
-              alignItems: 'center',
-            }}
-          >
-            <Pressable
-              onPress={openInspector}
-              onLongPress={props.onLongPress}
-              delayLongPress={420}
-              accessible
-              accessibilityRole="button"
-              accessibilityLabel={props.block.s || props.block.raw || `Equation on page ${props.block.p}`}
-              accessibilityHint="Tap to inspect or zoom this equation"
+          <>
+            <ScrollView
+              horizontal
+              bounces={false}
+              alwaysBounceHorizontal={false}
+              directionalLockEnabled
+              nestedScrollEnabled
+              showsHorizontalScrollIndicator
+              style={{ width: props.width }}
+              contentContainerStyle={{
+                width: cropContentW,
+                paddingVertical: 6,
+                paddingRight: 24,
+                alignItems: 'center',
+              }}
             >
-              <Image
-                source={{ uri: crop.uri }}
-                style={{ width: displayW, height: displayH }}
-                resizeMode="contain"
-                fadeDuration={90}
-              />
-            </Pressable>
-          </ScrollView>
+              <Pressable
+                onPress={openInspector}
+                onLongPress={props.onLongPress}
+                delayLongPress={420}
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={props.block.s || props.block.raw || `Equation on page ${props.block.p}`}
+                accessibilityHint="Tap to inspect or zoom this equation"
+              >
+                <Image
+                  source={{ uri: crop.uri }}
+                  style={{ width: displayW, height: displayH }}
+                  resizeMode="contain"
+                  fadeDuration={90}
+                />
+              </Pressable>
+            </ScrollView>
+            <Text style={[styles.scrollHint, { color: theme.inkFaint }]}>swipe →</Text>
+          </>
         ) : (
           <Pressable
             onPress={openInspector}
@@ -455,6 +481,13 @@ const styles = StyleSheet.create({
   wrap: { marginTop: 8, marginBottom: 20, overflow: 'visible' },
   cropWrap: { marginTop: 10, marginBottom: 22 },
   cropCenter: { alignItems: 'center', paddingVertical: 6 },
+  scrollHint: {
+    fontSize: 11,
+    letterSpacing: 0.4,
+    textAlign: 'right',
+    marginTop: 2,
+    opacity: 0.65,
+  },
   equationRow: { flexDirection: 'row', alignItems: 'center' },
   number: { width: 58, paddingLeft: 6, fontFamily: fonts.serif, fontSize: 13, textAlign: 'right' },
   web: { opacity: 0.99 },

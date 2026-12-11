@@ -725,8 +725,22 @@ export default function ReadScreen() {
         </View>
       ) : null}
 
+      {/* Opaque status-bar shield so scrolling text never collides with clock/icons */}
+      <View
+        pointerEvents="none"
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          height: insets.top,
+          backgroundColor: theme.paper,
+          zIndex: 5,
+        }}
+      />
+
       {/* Progress hairline — continuation, not a scoreboard */}
-      <View style={[styles.progressTrack, { top: 0, backgroundColor: 'transparent' }]}>
+      <View style={[styles.progressTrack, { top: insets.top, backgroundColor: 'transparent', zIndex: 6 }]}>
         <View
           style={{
             height: 2,
