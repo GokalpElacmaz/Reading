@@ -19,7 +19,7 @@ type Rect = { x: number; y: number; w: number; h: number };
 type Tint = { bg: string; fg: string };
 export type EquationCropMask = { seed?: Rect; forbid?: Rect[] };
 
-const CROP_ALGO_VERSION = 4;
+const CROP_ALGO_VERSION = 5;
 const memoryCache = new Map<string, CachedEquationCrop>();
 const inflight = new Map<string, Promise<CachedEquationCrop | null>>();
 
