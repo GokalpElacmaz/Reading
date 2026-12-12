@@ -51,6 +51,7 @@ export function ContentsSheet({
   onJumpPage,
   onRemoveHighlight,
   onLinkArxiv,
+  onExportDebug,
   onClose,
 }: {
   blocks: Block[];
@@ -64,6 +65,7 @@ export function ContentsSheet({
   onJumpPage: (page: number) => void;
   onRemoveHighlight: (blockIndex: number) => void;
   onLinkArxiv?: (arxivInput: string) => Promise<{ ok: boolean; message: string }>;
+  onExportDebug?: (note: string) => Promise<{ ok: boolean; message: string }>;
   onClose: () => void;
 }) {
   const theme = useTheme();
@@ -75,6 +77,10 @@ export function ContentsSheet({
   const [arxivId, setArxivId] = useState('');
   const [linking, setLinking] = useState(false);
   const [linkStatus, setLinkStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [debugNote, setDebugNote] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const headings = useMemo<HeadingItem[]>(() => {
     const out: HeadingItem[] = [];
@@ -153,6 +159,22 @@ export function ContentsSheet({
       setLinkStatus({ ok: false, text: String(e?.message ?? 'Could not fetch arXiv source.') });
     } finally {
       setLinking(false);
+    }
+  };
+
+  const submitDebugExport = async () => {
+    if (!onExportDebug || exporting) return;
+    Keyboard.dismiss();
+    setExporting(true);
+    setExportStatus(null);
+    try {
+      const res = await onExportDebug(debugNote);
+      setExportStatus({ ok: res.ok, text: res.message });
+      if (res.ok) setDebugNote('');
+    } catch (e: any) {
+      setExportStatus({ ok: false, text: String(e?.message ?? 'Could not create debug bundle.') });
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -346,6 +368,64 @@ export function ContentsSheet({
                         ]}
                       >
                         {linkStatus.text}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            {onExportDebug ? (
+              <View style={[styles.arxivBox, { borderTopColor: theme.line }]}>
+                <Pressable onPress={() => setDebugOpen((v) => !v)} hitSlop={8}>
+                  <Text style={[styles.arxivLink, { color: theme.inkSoft }]}>
+                    {debugOpen
+                      ? 'Hide debug bundle export'
+                      : 'Spot a layout mistake? Share PDF + output (.zip) →'}
+                  </Text>
+                </Pressable>
+                {debugOpen ? (
+                  <View style={styles.arxivForm}>
+                    <Text style={[styles.arxivHint, { color: theme.inkFaint }]}>
+                      Packages the original PDF, generated layout, current page context, and rendered equation crops into one .zip for AirDrop or Files.
+                    </Text>
+                    <View style={styles.jumpControls}>
+                      <TextInput
+                        value={debugNote}
+                        onChangeText={setDebugNote}
+                        placeholder="Optional note (e.g. p.4 widetext eq)"
+                        placeholderTextColor={theme.inkFaint}
+                        returnKeyType="done"
+                        onSubmitEditing={submitDebugExport}
+                        style={[
+                          styles.arxivInput,
+                          {
+                            color: theme.ink,
+                            backgroundColor: theme.raised,
+                            borderColor: theme.line,
+                          },
+                        ]}
+                      />
+                      <Pressable
+                        onPress={submitDebugExport}
+                        disabled={exporting}
+                        style={[styles.jumpBtn, { backgroundColor: theme.accent }]}
+                      >
+                        {exporting ? (
+                          <ActivityIndicator size="small" color={theme.paper} />
+                        ) : (
+                          <Text style={[styles.jumpBtnText, { color: theme.paper }]}>Share</Text>
+                        )}
+                      </Pressable>
+                    </View>
+                    {exportStatus ? (
+                      <Text
+                        style={[
+                          styles.linkStatus,
+                          { color: exportStatus.ok ? theme.accent : theme.inkSoft },
+                        ]}
+                      >
+                        {exportStatus.text}
                       </Text>
                     ) : null}
                   </View>

@@ -41,6 +41,7 @@ export function EquationInspector({
   onTogglePreferCrop,
   onRecheck,
   onOpenPage,
+  onShareDebug,
   onClose,
 }: {
   docId: string;
@@ -53,6 +54,7 @@ export function EquationInspector({
   onTogglePreferCrop?: () => void;
   onRecheck?: () => Promise<boolean>;
   onOpenPage?: () => void;
+  onShareDebug?: () => Promise<void>;
   onClose: () => void;
 }) {
   const theme = useTheme();
@@ -282,6 +284,23 @@ export function EquationInspector({
             >
               <Text style={[styles.actionText, { color: theme.paper }]}>
                 View original page p. {block.p}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {onShareDebug ? (
+            <Pressable
+              onPress={() => {
+                setRecheckMsg(null);
+                void onShareDebug().catch((e) => setRecheckMsg(String(e?.message ?? e)));
+              }}
+              style={({ pressed }) => [
+                styles.actionBtn,
+                { backgroundColor: theme.raised, borderColor: theme.line, opacity: pressed ? 0.8 : 1 },
+              ]}
+            >
+              <Text style={[styles.actionText, { color: theme.inkSoft }]}>
+                Share PDF + output (.zip)
               </Text>
             </Pressable>
           ) : null}

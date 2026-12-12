@@ -43,6 +43,7 @@ import { MathEquation } from '../../src/reading/MathEquation';
 import { OriginalPage } from '../../src/reading/OriginalPage';
 import { depthForGap, ReEntry } from '../../src/reading/ReEntry';
 import { SwitchSheet } from '../../src/reading/SwitchSheet';
+import { shareDebugBundle } from '../../src/storage/debugExport';
 import {
   baseSize,
   buildLayout,
@@ -960,6 +961,17 @@ export default function ReadScreen() {
               ? undefined
               : async (arxivInput) => libraryRef.current.linkArxivSource(docId, arxivInput)
           }
+          onExportDebug={(note) =>
+            shareDebugBundle({
+              docId,
+              title: doc?.title ?? layout?.title,
+              currentPage,
+              currentBlock: topBlock,
+              note,
+              appearance,
+              fontSize: baseSize(sizeIndex),
+            })
+          }
           onClose={() => setContentsTab(null)}
         />
       ) : null}
@@ -989,6 +1001,17 @@ export default function ReadScreen() {
                 }
           }
           onOpenPage={hasOriginal ? () => setOriginalPage(inspectedEq.block.p) : undefined}
+          onShareDebug={async () => {
+            await shareDebugBundle({
+              docId,
+              title: doc?.title ?? layout?.title,
+              currentPage: inspectedEq.block.p,
+              currentBlock: inspectedEq.index,
+              note: `Equation #${inspectedEq.index} on p.${inspectedEq.block.p}${inspectedEq.equationNumber ? ` (${inspectedEq.equationNumber})` : ''}`,
+              appearance,
+              fontSize: baseSize(sizeIndex),
+            });
+          }}
           onClose={() => setInspectedEq(null)}
         />
       ) : null}

@@ -412,16 +412,73 @@
   function splitAtGutter(rows, gutter) {
     var gutterSpan = Math.max(4, gutter.end - gutter.start);
     var minGap = gutterSpan * 0.42;
+
+    // First identify uncut full-width math rows (e.g. a RevTeX `widetext`
+    // equation spanning across the gutter). Any wordless numerator/denominator/
+    // parenthesis row sitting directly above or below such a `widetext` row
+    // belongs to that full-width equation and MUST NOT be sliced in half!
+    var sortedItems = [];
+    var rowMeta = [];
+    for (var r0 = 0; r0 < rows.length; r0++) {
+      var its0 = rows[r0].items.slice().sort(function (a, b) { return a.x - b.x; });
+      sortedItems.push(its0);
+      var mChars = 0, aChars = 0, fullText = '';
+      var xMin0 = Infinity, xMax0 = -Infinity;
+      for (var m0 = 0; m0 < its0.length; m0++) {
+        aChars += its0[m0].s.length;
+        if (MATH_FONT.test(its0[m0].font || '')) mChars += its0[m0].s.length;
+        fullText += ' ' + its0[m0].s;
+        xMin0 = Math.min(xMin0, its0[m0].x);
+        xMax0 = Math.max(xMax0, its0[m0].x + its0[m0].w);
+      }
+      var hasGutterBridge = false;
+      if (xMin0 < gutter.start && xMax0 > gutter.end) {
+        hasGutterBridge = true;
+        for (var k0 = 1; k0 < its0.length; k0++) {
+          var pe0 = its0[k0 - 1].x + its0[k0 - 1].w;
+          var g0 = its0[k0].x - pe0;
+          if (pe0 <= gutter.center + 2 && its0[k0].x >= gutter.center - 2 && g0 >= minGap) {
+            hasGutterBridge = false;
+            break;
+          }
+        }
+      }
+      var pw0 = proseWords(fullText);
+      var mHeavy0 = aChars > 0 && mChars / aChars > 0.35;
+      rowMeta.push({
+        y: rows[r0].y,
+        size: rows[r0].size || 10,
+        pw: pw0,
+        mathHeavy: mHeavy0,
+        wideEq: hasGutterBridge && (mHeavy0 || pw0 <= 2),
+      });
+    }
+    // Propagate `wideEq` to immediately adjacent wordless rows (numerators,
+    // denominators, exponents, tall parentheses) within 22pt vertically.
+    for (var wp = 0; wp < 3; wp++) {
+      var changed = false;
+      for (var r1 = 0; r1 < rowMeta.length; r1++) {
+        if (rowMeta[r1].wideEq || rowMeta[r1].pw > 0) continue;
+        for (var r2 = 0; r2 < rowMeta.length; r2++) {
+          if (!rowMeta[r2].wideEq) continue;
+          if (Math.abs(rowMeta[r1].y - rowMeta[r2].y) <= 22) {
+            rowMeta[r1].wideEq = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+
     var out = [];
     for (var r = 0; r < rows.length; r++) {
-      var its = rows[r].items.slice().sort(function (a, b) { return a.x - b.x; });
-
-      var mathChars = 0, allChars = 0;
-      for (var m = 0; m < its.length; m++) {
-        allChars += its[m].s.length;
-        if (MATH_FONT.test(its[m].font || '')) mathChars += its[m].s.length;
+      var its = sortedItems[r];
+      if (rowMeta[r].wideEq) {
+        out.push(rows[r]);
+        continue;
       }
-      var mathHeavy = allChars > 0 && mathChars / allChars > 0.35;
+      var mathHeavy = rowMeta[r].mathHeavy;
 
       var cut = -1, widest = 0;
       for (var k = 1; k < its.length; k++) {
@@ -1080,32 +1137,41 @@
         if (lt.top > topmost + 3.5) nextTop = Math.min(nextTop, lt.top);
         if (lt.bottom < bottommost - 3.5) nextBot = Math.max(nextBot, lt.bottom);
       }
+      pg.stripped = [];
       pg.lines = pg.lines.filter(function (L) {
+        var keep = true;
         if (
           headBand && Math.abs(L.top - headBand.top) <= 2.5 && L.top <= topmost + 2.5 &&
           L.size <= headBand.size * 0.95 && L.text.length <= 130
-        ) return false;
+        ) keep = false;
         var centre = (L.top + L.bottom) / 2;
         var isFolioText = PAGE_NUMBER_ONLY.test(L.text);
-        if (isFolioText) {
+        if (keep && isFolioText) {
           for (var f = 0; f < folios.length; f++) {
-            if (Math.abs(centre - folios[f].centre) <= 7) return false;
+            if (Math.abs(centre - folios[f].centre) <= 7) { keep = false; break; }
           }
           // Outermost lone folio in outer 16% margin (catches page 1's bottom
           // "1" when pages 2..N set folios at the top, amsart 7pt page-1 "1",
           // and 1-2 page PDFs).
-          var isOuterTop = L.top <= topmost + 2.5 && L.top < pg.height * 0.16;
-          var isOuterBot = L.bottom >= bottommost - 2.5 && L.bottom > pg.height * 0.84;
-          var numVal = parseInt(L.text.replace(/[^\d]/g, ''), 10);
-          var matchesPageNum = isFinite(numVal) && Math.abs(numVal - pg.num) <= 1 && L.size <= bodySz * 0.88;
-          if (isOuterTop && (nextTop - L.bottom >= bodySz * 0.8 || L.top < pg.height * 0.10 || matchesPageNum)) return false;
-          if (isOuterBot && (L.top - nextBot >= bodySz * 0.8 || L.bottom > pg.height * 0.90 || matchesPageNum)) return false;
+          if (keep) {
+            var isOuterTop = L.top <= topmost + 2.5 && L.top < pg.height * 0.16;
+            var isOuterBot = L.bottom >= bottommost - 2.5 && L.bottom > pg.height * 0.84;
+            var numVal = parseInt(L.text.replace(/[^\d]/g, ''), 10);
+            var matchesPageNum = isFinite(numVal) && Math.abs(numVal - pg.num) <= 1 && L.size <= bodySz * 0.88;
+            if (isOuterTop && (nextTop - L.bottom >= bodySz * 0.8 || L.top < pg.height * 0.10 || matchesPageNum)) keep = false;
+            if (isOuterBot && (L.top - nextBot >= bodySz * 0.8 || L.bottom > pg.height * 0.90 || matchesPageNum)) keep = false;
+          }
         }
-        var inMargin = L.top < pg.height * 0.085 || L.bottom > pg.height * 0.915;
-        if (!inMargin) return true;
-        if (isFolioText) return false;
-        if (L.text.length < 160 && MARGIN_BOILERPLATE_RE.test(L.text)) return false;
-        return !heads[normKey(L.text)];
+        if (keep) {
+          var inMargin = L.top < pg.height * 0.085 || L.bottom > pg.height * 0.915;
+          if (inMargin) {
+            if (isFolioText) keep = false;
+            else if (L.text.length < 160 && MARGIN_BOILERPLATE_RE.test(L.text)) keep = false;
+            else if (heads[normKey(L.text)]) keep = false;
+          }
+        }
+        if (!keep) pg.stripped.push(L);
+        return keep;
       });
     }
   }
@@ -1122,21 +1188,76 @@
   function orderByGutter(pg, gutter) {
     var sorted = pg.lines.slice().sort(byTop);
     var tol = (gutter.end - gutter.start) * 0.5;
+    var pageLeft = pg.width, pageRight = 0;
+    for (var pm = 0; pm < sorted.length; pm++) {
+      if (sorted[pm].x0 < pageLeft) pageLeft = sorted[pm].x0;
+      if (sorted[pm].x1 > pageRight) pageRight = sorted[pm].x1;
+    }
+    if (pageLeft >= pageRight) { pageLeft = 0; pageRight = pg.width; }
+
+    // Initial column assignment for every line.
+    var side = new Array(sorted.length);
+    for (var s0 = 0; s0 < sorted.length; s0++) {
+      var L0 = sorted[s0];
+      if (L0.x1 <= gutter.start + tol) side[s0] = 'L';
+      else if (L0.x0 >= gutter.end - tol) side[s0] = 'R';
+      else side[s0] = 'F';
+    }
+
+    // Coalesce `widetext` zones: a short wordless line (numerator, denominator,
+    // exponent, equation number) sitting within 20pt vertically of a full-width
+    // math/wide line — with no prose sitting beside it in the other column —
+    // belongs to that SAME full-width band instead of fragmenting the equation
+    // across separate left/right/full bands.
+    for (var cp = 0; cp < 3; cp++) {
+      var promoted = false;
+      for (var si = 0; si < sorted.length; si++) {
+        if (side[si] === 'F') continue;
+        var Ls = sorted[si];
+        if (proseWords(Ls.text) > 0) continue;
+        // Check if a full-width non-prose (or short) line is within 20pt vertically.
+        var nearFull = false;
+        for (var sj = 0; sj < sorted.length; sj++) {
+          if (side[sj] !== 'F') continue;
+          var Lf = sorted[sj];
+          if (proseWords(Lf.text) >= 4) continue;
+          var vd = Math.max(0, Math.max(Ls.top, Lf.top) - Math.min(Ls.bottom, Lf.bottom));
+          if (vd <= 20) { nearFull = true; break; }
+        }
+        if (!nearFull) continue;
+        // Ensure no real prose line sits horizontally beside Ls in the opposite column.
+        var oppProse = false;
+        for (var sk = 0; sk < sorted.length; sk++) {
+          if (sk === si || side[sk] === 'F' || side[sk] === side[si]) continue;
+          var Lo = sorted[sk];
+          if (proseWords(Lo.text) >= 2 && Lo.top < Ls.bottom + 2 && Lo.bottom > Ls.top - 2) {
+            oppProse = true;
+            break;
+          }
+        }
+        if (!oppProse) {
+          side[si] = 'F';
+          promoted = true;
+        }
+      }
+      if (!promoted) break;
+    }
+
     var bands = [];
     var left = [], right = [], full = [];
 
     function flushColumns() {
-      if (left.length) { bands.push(bandOf(left, 0, gutter.start)); left = []; }
-      if (right.length) { bands.push(bandOf(right, gutter.end, pg.width)); right = []; }
+      if (left.length) { bands.push(bandOf(left, pageLeft, gutter.start, false)); left = []; }
+      if (right.length) { bands.push(bandOf(right, gutter.end, pageRight, false)); right = []; }
     }
     function flushFull() {
-      if (full.length) { bands.push(bandOf(full, 0, pg.width)); full = []; }
+      if (full.length) { bands.push(bandOf(full, pageLeft, pageRight, true)); full = []; }
     }
 
     for (var i = 0; i < sorted.length; i++) {
       var L = sorted[i];
-      if (L.x1 <= gutter.start + tol) { flushFull(); left.push(L); }
-      else if (L.x0 >= gutter.end - tol) { flushFull(); right.push(L); }
+      if (side[i] === 'L') { flushFull(); left.push(L); }
+      else if (side[i] === 'R') { flushFull(); right.push(L); }
       else { flushColumns(); full.push(L); }
     }
     flushFull();
@@ -1205,12 +1326,26 @@
 
   function byTop(a, b) { return a.top - b.top; }
 
-  function bandOf(lines, left, right) {
+  function bandOf(lines, left, right, isFull) {
     var starts = [], ends = [];
     for (var i = 0; i < lines.length; i++) { starts.push(lines[i].x0); ends.push(lines[i].x1); }
+    var pLeft = lines.length ? percentile(starts, 0.15) : left;
+    var pRight = lines.length ? percentile(ends, 0.88) : right;
+    // A full-width (widetext / title / abstract) band must NEVER collapse its
+    // [left, right] bounds down to one short numerator line — keep the real
+    // full-page margins so wide equations span both columns intact.
+    if (isFull) {
+      return {
+        left: Math.min(left, pLeft),
+        right: Math.max(right, pRight),
+        full: true,
+        lines: lines,
+      };
+    }
     return {
-      left: lines.length ? percentile(starts, 0.15) : left,
-      right: lines.length ? percentile(ends, 0.88) : right,
+      left: pLeft,
+      right: pRight,
+      full: false,
       lines: lines,
     };
   }
@@ -2247,8 +2382,17 @@
           var startsLowerW = /^\s*[a-z]{2,}\b/.test(L.text);
           var endsOpenProse = /\b(?:the|a|an|of|in|on|to|for|with|by|as|is|are|was|were|be|that|which|where|when|while|and|or|so|gives|give|define|defines|radius|if|then|than|into|from)\s*$/i.test(L.text);
           var reachesR = (band.right - L.x1) < Math.max(14, bodySize * 1.6);
+          // Hanging-indent wrapped tail of a preceding prose/list line
+          // (e.g. "8. (... which has d_r" -> "weight u_r)" or "according" -> "to F3)"):
+          // sits tightly below an open non-math line with no display relation.
+          var hangingTail =
+            !!(prevL && !prevL.math && gAbove <= normalGap * 1.45 && !SENTENCE_END.test(prevL.text)) &&
+            (L.x0 - prevL.x0) <= Math.max(24, bodySize * 2.5) &&
+            !/[=≤≥≡≈≃→←∑∫∏]/.test(L.text) &&
+            (startsLowerW || /^\s*(?:to|of|in|on|at|by|as|is|or|we|so|if|an|no|up|and|the|for)\b/i.test(L.text) || /[):;,.]\s*$/.test(L.text));
           if (
             endsHyphen ||
+            hangingTail ||
             (flushL && (
               prevHyphen ||
               ((tightAbove || tightBelow) && hasSomeProse) ||
@@ -2295,6 +2439,15 @@
             if (!okRow) break;
             if (nl.text.length >= 420) break;
             if (nl.top - bottom > Math.max(size, nl.size) * 3.0) break;
+            // Do not absorb a tiny inline glyph (e.g. √ from the next prose
+            // line) that overlaps or sits flush against a prose line directly
+            // below it while separated by a clear gap from this equation.
+            if (nl.top - bottom > 3 && nl.text.replace(/\s/g, '').length <= 6) {
+              var nxtAfter = k2 + 1 < ordered.length ? ordered[k2 + 1] : null;
+              if (nxtAfter && nxtAfter.line && nxtAfter.page === e.page && nxtAfter.band === e.band && isProseLine(nxtAfter.line, band) && nl.bottom > nxtAfter.line.top - 2) {
+                break;
+              }
+            }
             var xGap = Math.max(0, Math.max(left, nl.x0) - Math.min(right, nl.x1));
             var maxXGap = vOverlapFwd ? Math.max(size, nl.size) * 8 : Math.max(size, nl.size) * 3.5;
             if (xGap > maxXGap) break;
@@ -2361,17 +2514,31 @@
             if (headingLevel(cand, bodySize, outlineTitles)) return true;
             var cpw = proseWords(cand.text);
             if (cpw >= 2) return true;
-            if (cpw >= 1 && (cand.x0 - band.left) < Math.max(6, bodySize * 0.85)) return true;
+            var nearLeft = (cand.x0 - band.left) < Math.max(6, bodySize * 0.85);
+            if (cpw >= 1 && nearLeft) return true;
+            // Catch short hanging-indent / flush-left paragraph tail lines like
+            // "weight u_r)", "coherences)", or "to F3)" sitting above a display equation.
+            if (
+              (cand.x0 - band.left) <= Math.max(36, bodySize * 3.5) &&
+              !/[=≤≥≡≈≃→←∑∫∏]/.test(cand.text) &&
+              (cpw >= 1 || /^\s*(?:to|of|in|on|at|by|as|is|or|we|so|if|and|the|for)\b/i.test(cand.text))
+            ) {
+              return true;
+            }
             return false;
           };
           // Find the nearest genuine prose/heading ceiling & floor first so the
           // spatial sweep never crosses out of this equation's whitespace slot.
           var proseCeiling = -Infinity, proseFloor = Infinity;
-          for (var pc0 = 0; pc0 < pgm.lines.length; pc0++) {
-            var pcl = pgm.lines[pc0];
+          var allPageLines = pgm.stripped && pgm.stripped.length
+            ? pgm.lines.concat(pgm.stripped)
+            : pgm.lines;
+          for (var pc0 = 0; pc0 < allPageLines.length; pc0++) {
+            var pcl = allPageLines[pc0];
             if (pcl.inline || eqLines.indexOf(pcl) >= 0) continue;
             if (pcl.x1 <= band.left - 4 || pcl.x0 >= band.right + 4) continue;
-            if (!isTrueNonEqLine(pcl)) continue;
+            var isStripped = pgm.stripped && pgm.stripped.indexOf(pcl) >= 0;
+            if (!isStripped && !isTrueNonEqLine(pcl)) continue;
             if (pcl.bottom <= top + 2 && pcl.y < top) {
               if (pcl.bottom > proseCeiling) proseCeiling = pcl.bottom;
             } else if (pcl.top >= bottom - 2 && pcl.y > bottom) {
@@ -2386,9 +2553,19 @@
               if (spl.inline || spl._eqDone || eqLines.indexOf(spl) >= 0) continue;
               if (spl.x1 <= band.left - 6 || spl.x0 >= band.right + 14) continue;
               if (isTrueNonEqLine(spl)) continue;
-              if (spl.top < proseCeiling - 1 || spl.bottom > proseFloor + 1) continue;
+              // Never absorb inline symbols (e.g. √ from the prose line below)
+              // that overlap or sit strictly closer to proseCeiling / proseFloor
+              // than to the equation itself.
+              if (spl.top < proseCeiling + 2 || spl.bottom > proseFloor - 2) continue;
               var vDist = Math.max(0, Math.max(top, spl.top) - Math.min(bottom, spl.bottom));
               if (vDist > eqMaxDist) continue;
+              var distToProse = Math.min(
+                isFinite(proseCeiling) ? Math.max(0, spl.top - proseCeiling) : Infinity,
+                isFinite(proseFloor) ? Math.max(0, proseFloor - spl.bottom) : Infinity
+              );
+              if (vDist > 2 && distToProse < vDist * 0.6) continue;
+              // Never absorb a stray word line unless it's an indented case condition.
+              if (proseWords(spl.text) >= 1 && spl.x0 < left + 16) continue;
               // Never merge two separate numbered equations unless they overlap vertically.
               var curHasNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(rawParts.join(' '));
               var spHasNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(spl.text);
@@ -2413,21 +2590,23 @@
           // "( )", brackets "[ ]", radicals, and right-margin equation numbers
           // are always inside coreBox.
           var padX = Math.max(size, bodySize || size) * 4.2;
-          var bandSlop = pgm.twoCol
+          var isNarrowCol = pgm.twoCol && !(e.band && e.band.full);
+          var bandSlop = isNarrowCol
             ? Math.max(size, bodySize || size) * 0.55
             : Math.max(size, bodySize || size) * 1.4;
           var eqLeft = Math.max(band.left - bandSlop, left - padX);
           var eqRight = Math.min(band.right + bandSlop, right + padX);
 
           // Clamp above/below ONLY against genuine non-equation lines (prose,
-          // headings, captions) or clearly separate equations — NEVER against an
-          // unabsorbed denominator, numerator, or limit belonging to this equation!
+          // headings, captions, stripped folios/headers) or clearly separate equations.
           var above = -Infinity, below = Infinity;
-          for (var pi0 = 0; pi0 < pgm.lines.length; pi0++) {
-            var ol = pgm.lines[pi0];
+          for (var pi0 = 0; pi0 < allPageLines.length; pi0++) {
+            var ol = allPageLines[pi0];
             if (ol.inline || eqLines.indexOf(ol) >= 0) continue;
             if (ol.x1 <= eqLeft + 2 || ol.x0 >= eqRight - 2) continue;
+            var olStripped = pgm.stripped && pgm.stripped.indexOf(ol) >= 0;
             var isClearNeighbour =
+              olStripped ||
               ol._eqDone ||
               isTrueNonEqLine(ol) ||
               /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(ol.text) ||
@@ -2459,19 +2638,19 @@
           var seedRect = rect(pgm, seedLeft, seedTop, seedRight, seedBot);
 
           // Record exact bounding boxes of GENUINE non-equation neighbouring
-          // lines (prose, headings, captions, opposite-column text, or clearly
-          // separate numbered equations) — NEVER unabsorbed denominators,
-          // numerators, exponents, or limits!
+          // lines (prose, headings, captions, stripped folios/running heads,
+          // opposite-column text, or clearly separate numbered equations).
           var forbidRects = [];
           var haloMarginX = Math.max(24, padX);
           var haloMarginY = Math.max(28, padY * 1.5);
-          for (var fi0 = 0; fi0 < pgm.lines.length; fi0++) {
-            var fl = pgm.lines[fi0];
+          for (var fi0 = 0; fi0 < allPageLines.length; fi0++) {
+            var fl = allPageLines[fi0];
             if (fl.inline || eqLines.indexOf(fl) >= 0) continue;
             if (fl.x1 < eqLeft - haloMarginX || fl.x0 > eqRight + haloMarginX) continue;
             if (fl.bottom < topY - haloMarginY || fl.top > botY + haloMarginY) continue;
-            var otherCol = pgm.twoCol && (fl.x1 <= band.left - 3 || fl.x0 >= band.right + 3);
-            var isNonEq = isTrueNonEqLine(fl);
+            var flStripped = pgm.stripped && pgm.stripped.indexOf(fl) >= 0;
+            var otherCol = isNarrowCol && (fl.x1 <= band.left - 3 || fl.x0 >= band.right + 3);
+            var isNonEq = flStripped || isTrueNonEqLine(fl);
             var separateEq =
               /\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)\s*$/.test(fl.text) &&
               (fl.bottom < seedTop - bodySize * 1.2 || fl.top > seedBot + bodySize * 1.2);
@@ -3216,13 +3395,14 @@
           angle: Math.atan2(m[1], m[0]),
         });
       }
+      var pageGutter = docGutter || findGutter(runs, vp.width);
       pages.push({
         num: p,
         width: vp.width,
         height: vp.height,
-        gutter: docGutter,
+        gutter: pageGutter,
         draws: collectDraws(pdfjsLib, ops, vp),
-        lines: buildLines(runs, vp.width, docGutter),
+        lines: buildLines(runs, vp.width, pageGutter),
       });
       page.cleanup();
 
@@ -3609,8 +3789,11 @@
     var sy1 = seedPx ? seedPx.y1 : coreY1;
 
     // 1. Mark components belonging to known neighbouring prose / column lines.
-    //    Protect tall vertical delimiters — "( ) [ ] { } |" — and any stroke
-    //    that spans meaningfully into the equation core.
+    //    Expand forbid boxes slightly vertically (+2.4pt top for ascenders/dots/
+    //    superscripts like † on the line below, +1.8pt bottom for descenders on
+    //    the line above) while protecting tall delimiters and equation core strokes.
+    var forbidTopPad = Math.max(2, Math.round(scale * 2.4));
+    var forbidBotPad = Math.max(2, Math.round(scale * 1.8));
     if (forbidPx && forbidPx.length) {
       for (var ci = 1; ci < comps.length; ci++) {
         var c = comps[ci];
@@ -3621,7 +3804,7 @@
         if (mostlyInSeed || isTallDelimiter) continue;
         for (var fi = 0; fi < forbidPx.length; fi++) {
           var F = forbidPx[fi];
-          if (c.cy >= F.y0 - 1.0 && c.cy <= F.y1 + 1.0 && c.cx >= F.x0 - 1.5 && c.cx <= F.x1 + 1.5) {
+          if (c.cy >= F.y0 - forbidTopPad && c.cy <= F.y1 + forbidBotPad && c.cx >= F.x0 - 2 && c.cx <= F.x1 + 2) {
             c.forbid = true;
             break;
           }
@@ -3758,6 +3941,60 @@
         if (take && selectComp(uc)) added++;
       }
       if (!added) break;
+    }
+
+    // 3b. Strip subtle stray outer-edge dust/sliver bands (e.g. 1-3px ascender
+    //     or superscript tips leaking from the prose line below/above) that sit
+    //     strictly outside seedPx across a clear horizontal white gap.
+    if (selY0 <= selY1) {
+      var dustMaxH = Math.max(5, Math.round(scale * 2.8));
+      var dustMinGap = Math.max(6, Math.round(scale * 3.8));
+      var rowOcc = new Uint8Array(selY1 - selY0 + 1);
+      for (var oc = 1; oc < comps.length; oc++) {
+        var occ = comps[oc];
+        if (!occ.selected) continue;
+        for (var oy = occ.y0; oy <= occ.y1; oy++) rowOcc[oy - selY0] = 1;
+      }
+      var sbands = [];
+      var inB = false, bS = 0;
+      for (var bi2 = 0; bi2 < rowOcc.length; bi2++) {
+        if (rowOcc[bi2] && !inB) { inB = true; bS = selY0 + bi2; }
+        else if (!rowOcc[bi2] && inB) { inB = false; sbands.push([bS, selY0 + bi2 - 1]); }
+      }
+      if (inB) sbands.push([bS, selY1]);
+      var droppedOuter = false;
+      if (sbands.length >= 2) {
+        var topB = sbands[0];
+        if (topB[1] < sy0 - scale * 2 && (topB[1] - topB[0] + 1) <= dustMaxH && (sbands[1][0] - topB[1]) >= dustMinGap) {
+          for (var dc1 = 1; dc1 < comps.length; dc1++) {
+            if (comps[dc1].selected && comps[dc1].y1 <= topB[1]) comps[dc1].selected = false;
+          }
+          sbands.shift();
+          droppedOuter = true;
+        }
+      }
+      if (sbands.length >= 2) {
+        var botB = sbands[sbands.length - 1];
+        var prevBotB = sbands[sbands.length - 2];
+        if (botB[0] > sy1 + scale * 2 && (botB[1] - botB[0] + 1) <= dustMaxH && (botB[0] - prevBotB[1]) >= dustMinGap) {
+          for (var dc2 = 1; dc2 < comps.length; dc2++) {
+            if (comps[dc2].selected && comps[dc2].y0 >= botB[0]) comps[dc2].selected = false;
+          }
+          sbands.pop();
+          droppedOuter = true;
+        }
+      }
+      if (droppedOuter) {
+        selX0 = w; selY0 = h; selX1 = -1; selY1 = -1;
+        for (var rc = 1; rc < comps.length; rc++) {
+          var rcc = comps[rc];
+          if (!rcc.selected) continue;
+          if (rcc.x0 < selX0) selX0 = rcc.x0;
+          if (rcc.y0 < selY0) selY0 = rcc.y0;
+          if (rcc.x1 > selX1) selX1 = rcc.x1;
+          if (rcc.y1 > selY1) selY1 = rcc.y1;
+        }
+      }
     }
 
     // 4. Erase every non-selected ink pixel cleanly to pure paper white.

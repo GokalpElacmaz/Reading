@@ -23,6 +23,7 @@ import {
 import { useLibrary } from '../src/library/LibraryProvider';
 import { progressOf } from '../src/library/shelf';
 import { removeDoc } from '../src/storage/paths';
+import { shareDebugBundle } from '../src/storage/debugExport';
 import { fonts, useTheme } from '../src/theme';
 import { agoShort } from '../src/util/time';
 
@@ -124,6 +125,19 @@ export default function Library() {
           onPress: () => library.retryDocument(doc.id),
         });
       }
+      buttons.push({
+        text: 'Share PDF + output (.zip)',
+        onPress: () => {
+          void shareDebugBundle({
+            docId: doc.id,
+            title: doc.title,
+            currentPage: doc.pos_page ?? 1,
+            currentBlock: doc.pos_block ?? 0,
+          }).catch((e) => {
+            Alert.alert('Export failed', String(e?.message ?? e));
+          });
+        },
+      });
       buttons.push({
         text: isFinished ? 'Reopen reading' : 'Mark as finished',
         onPress: async () => {
