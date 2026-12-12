@@ -221,8 +221,9 @@
     '†': '\\dagger ', '∗': '*', '′': "'",
     '⊥': '\\perp ', '∥': '\\parallel ', '∅': '\\emptyset ', '∀': '\\forall ', '∃': '\\exists ',
     '∫': '\\int ', '∮': '\\oint ', '∑': '\\sum ', '∏': '\\prod ', '∝': '\\propto ',
+    '□': '\\Box ', '■': '\\blacksquare ', '◦': '\\circ ', '∘': '\\circ ', '⋆': '\\star ',
   };
-  var SCRIPT_TOKEN_OK = /^[A-Za-zÀ-ɏ\u1e00-\u1eff0-9α-ωΑ-Ωϵϑϖϱςϕ∆∞∂∇ℓℏ±∓−+\-,.'′∗*†⊥∥()\[\]]+$/;
+  var SCRIPT_TOKEN_OK = /^[A-Za-zÀ-ɏ\u1e00-\u1eff0-9α-ωΑ-Ωϵϑϖϱςϕ∆∞∂∇ℓℏ±∓−+\-\/,.'′∗*†⊥∥()\[\]]+$/;
 
   var COMB_TO_KATEX = {
     '\u0307': '\\dot', '\u0308': '\\ddot', '\u0302': '\\hat',
@@ -929,19 +930,24 @@
         }
         var rPw = proseWords(rTxt);
         var rIsMath = rAllC > 0 && rMathC / rAllC > 0.45;
-        var rLeadProse = /^\s*(?:by|to|of|in|on|at|as|is|or|we|so|if|an|no|up|and|the|for|with|from|via|per)\b/i.test(rTxt);
+        var rLeadProse = /^\s*(?:by|to|of|in|on|at|as|is|or|we|so|if|an|no|up|and|the|for|with|from|via|per)\s+/i.test(rTxt);
         var rIsHost = (!rIsMath || rPw >= 2) && rMaxSz >= 7.2 && (rPw >= 2 || (rPw >= 1 && rx1 - rx0 >= 32) || rLeadProse);
+        var rCompact = rTxt.replace(/\s/g, '').length;
         rowInfo.push({
-          x0: rx0, x1: rx1, y: rL.y, maxSz: rMaxSz,
+          x0: rx0, x1: rx1, y: rL.y, maxSz: rMaxSz, compactLen: rCompact,
           text: rTxt.trim(), pw: rPw, isMath: rIsMath, isHost: rIsHost,
         });
       }
       var absorbedRow = {};
       for (var ra = 0; ra < lines.length; ra++) {
         var ia = rowInfo[ra];
-        var allowMathWord = ia.isMath && ia.pw <= 1 && (ia.x1 - ia.x0) < 95;
-        if (ia.isHost || (ia.pw > 0 && !allowMathWord) || (ia.x1 - ia.x0) > 130) continue;
-        if (/[=≤≥≡≈≃→←]/.test(ia.text) || /\(\s*\d+\s*\)\s*$/.test(ia.text)) continue;
+        // A prose line in a wide single-column paper can carry two or more
+        // inline superscripts/subscripts on the same sub-baseline (e.g. "(0)  (2)"
+        // or "in,Q   in,QP" spanning 250pt across the line), so gate on compact
+        // non-space character count instead of bounding-box width!
+        var allowMathWord = ia.isMath && ia.pw <= 1 && ia.compactLen <= 32;
+        if (ia.isHost || (ia.pw > 0 && !allowMathWord) || ia.compactLen > 36) continue;
+        if (/[=≤≥≡≈≃→←]/.test(ia.text)) continue;
         var bestH = -1, bestHDist = Infinity;
         for (var rb = 0; rb < lines.length; rb++) {
           if (rb === ra || absorbedRow[rb]) continue;
@@ -949,9 +955,9 @@
           if (!ib.isHost) continue;
           if (ia.maxSz >= ib.maxSz * 0.88) continue;
           // Horizontal containment within the host prose line (allow slight script overhang).
-          if (ia.x0 < ib.x0 - 2 || ia.x1 > ib.x1 + 10) continue;
-          var dyH = ib.y - ia.y; // > 0 means A is above B (superscript)
-          if (dyH < -ib.maxSz * 0.55 || dyH > ib.maxSz * 1.15) continue;
+          if (ia.x0 < ib.x0 - 4 || ia.x1 > ib.x1 + 12) continue;
+          var dyH = ib.y - ia.y; // > 0 means A is above B (superscript); < 0 means subscript
+          if (dyH < -ib.maxSz * 0.78 || dyH > ib.maxSz * 1.15) continue;
           var dAbs = Math.abs(dyH);
           if (dAbs < bestHDist) { bestHDist = dAbs; bestH = rb; }
         }
@@ -2358,13 +2364,20 @@
 
   var SHORT_PROSE_WORDS = /\b(?:is|are|was|were|be|of|in|to|on|at|by|as|we|or|an|so|it|if|no|do|up|for|the|and|has|had|can|may|let|see|use|not|from|with|that|this|when|then|here|into|over|than|such|each|both|only|also|have|been|will|must|more|less|used|thus|hence|since|where|while|which|after|gives|using)\b/gi;
   var FRONTMATTER_META_RE = /^\s*(?:\[Author\]|\[Affiliation\]|\(Dated:)/i;
+  var TOC_DOT_LEADER = /(?:\.\s*){4,}\d{1,4}\s*$|(?:\.\s*){6,}/;
 
   /** True when a line reads as prose (even if packed with math symbols, e.g. algebra proofs). */
   function isProseLine(line, band) {
     if (!line) return false;
     var text = String(line.text || '');
-    if (FRONTMATTER_META_RE.test(text)) return true;
+    if (FRONTMATTER_META_RE.test(text) || TOC_DOT_LEADER.test(text)) return true;
+    // A right-numbered display equation with a short parenthetical condition
+    // (e.g. "M = A_d[...] d even (in harmonic gauge), (2.120)") is an equation,
+    // never prose.
+    var hasEqNum = /\(\s*[A-Za-z]?\d+(?:\.\d+)+[a-z]?\s*\)\s*$/.test(text) ||
+      (/\(\s*\d+[a-z]?\s*\)\s*$/.test(text) && /[=≡∼≈≃]/.test(text));
     var pw = proseWords(text);
+    if (hasEqNum && pw <= 5 && !PROSE_STARTER.test(text) && /[=≡∼≈≃≤≥<>→←]/.test(text)) return false;
     if (pw >= 5) return true;
     if (pw >= 3 && PROSE_STARTER.test(text)) return true;
     var flushLeft = !band || line.x0 - band.left < Math.max(3, line.size * 0.7);
@@ -2541,9 +2554,18 @@
     var t = L.text;
     var len = t.length;
     if (len > 190) return null;
-    if (outlineTitles && outlineTitles[normKey(t)]) return t.length < 60 ? 'h1' : 'h2';
-
     var ratio = L.size / bodySize;
+    // Never let a PDF outline match turn a math formula fragment (e.g. "d∑−1"
+    // or "(d−2)" colliding with bookmark "d = 4" under normKey -> "d #") into
+    // a giant heading!
+    if (outlineTitles && !L.math && ratio >= 0.90 && !/[∑∫∏√∂∇]/.test(t) && !TOC_DOT_LEADER.test(t)) {
+      var exactKey = t.toLowerCase().replace(/\s+/g, ' ').trim();
+      var fuzzyKey = normKey(t);
+      var hasEnoughLetters = (t.match(/[A-Za-z]/g) || []).length >= 4;
+      if (outlineTitles['=' + exactKey] || (hasEnoughLetters && outlineTitles[fuzzyKey])) {
+        return t.length < 60 ? 'h1' : 'h2';
+      }
+    }
     var endsLikeProse = SENTENCE_END.test(t) && (len > 60 || /[,;]|\[\d/.test(t));
     // Exclude decimal measurements ("13.33 Hz, ...", "0.5 MeV") from numbered headings.
     var decimalMeasure = /^\s*(?:0\.\d|\d+\.\d{2,}\s+[A-Za-z])/.test(t);
@@ -2571,8 +2593,8 @@
     if ((t.match(/[A-Za-zÀ-ɏ]/g) || []).length < 3) return null;
     if (/^\s*(?:[•▪◦·⁃]|\(?[0-9ivxIVXa-z]{1,4}\))/.test(t)) return null;
 
-    if (ratio >= 1.55 && len < 150) return 'h1';
-    if (ratio >= 1.26 && len < 150) return 'h2';
+    if (ratio >= 1.55 && len < 150 && !L.math && !/[∑∫∏√]/.test(t)) return 'h1';
+    if (ratio >= 1.26 && len < 150 && !L.math && !/[∑∫∏√]/.test(t)) return 'h2';
     if (ratio >= 1.12 && len < 130 && !endsLikeProse) return 'h3';
     // "Extended bulk thermodynamics. The thermody-": a head run into its
     // paragraph, as letters journals set them. Mostly bold, but the line runs
@@ -2630,7 +2652,12 @@
     var outlineTitles = {};
     if (meta.outline) for (i = 0; i < meta.outline.length; i++) {
       var ot = cleanText(meta.outline[i]);
-      if (ot) outlineTitles[normKey(ot)] = 1;
+      if (!ot) continue;
+      outlineTitles['=' + ot.toLowerCase().replace(/\s+/g, ' ').trim()] = 1;
+      if ((ot.match(/[A-Za-z]/g) || []).length >= 4) {
+        var nk = normKey(ot);
+        if (nk) outlineTitles[nk] = 1;
+      }
     }
 
     // Reading order + figure regions, page by page.
@@ -2916,15 +2943,16 @@
             (!flushL && tightBelow && reachesR && (pwLine >= 2 || endsOpenProse))
           ) {
             proseShaped = true;
+            L._paraTail = true;
           }
         }
       }
 
       // Pre-mark short flush-left wrapped paragraph tails (e.g. "55," after
-      // "...putting eq.56 into eq." or "by γ^{μν}," after "...multiply both
-      // sides of eq. 50") so they ALWAYS stay in prose, NEVER get absorbed by
-      // a display equation below, and ALWAYS enter forbidRects.
-      if (!proseShaped && (L.x0 - band.left) < Math.max(6, bodySize * 0.72) && !/[=≤≥≡≈≃→←∑∫∏]/.test(L.text)) {
+      // "...putting eq.56 into eq.", "by γ^{μν}," after "...eq. 50", or
+      // "d > 4 is" after "...for") so they ALWAYS stay in prose, NEVER get
+      // absorbed by a display equation below, and ALWAYS enter forbidRects.
+      if (!proseShaped && (L.x0 - band.left) < Math.max(6, bodySize * 0.72) && !/[=≤≥≡≈≃→←∑∫∏]/.test(L.text) && !/\(\s*[A-Za-z]?\d+(?:\.\d+)*[a-z]?\s*\)\s*$/.test(L.text)) {
         var prevTail = null;
         for (var ptIdx = i - 1; ptIdx >= 0; ptIdx--) {
           var pte = ordered[ptIdx];
@@ -2933,11 +2961,9 @@
         }
         var prevOpenOrRef = !!(prevTail && !prevTail.math && (!SENTENCE_END.test(prevTail.text) || /\b(?:eq|eqs|fig|figs|ref|refs|sec|ch|tab|no)\.\s*$/i.test(prevTail.text)));
         var tailGap = prevTail ? (L.top - prevTail.bottom) : Infinity;
-        if (
-          prevOpenOrRef &&
-          tailGap <= normalGap * 1.45 &&
-          /^\s*(?:\d+[a-z]?[.,;:]|\[\d+\][.,;:]?|(?:by|to|of|in|on|at|as|is|or|we|so|if|an|no|up|and|the|for|with|from|via|per)\b)/i.test(L.text)
-        ) {
+        var startsTail = /^\s*(?:\d+[a-z]?[.,;:]|\[\d+\][.,;:]?|(?:by|to|of|in|on|at|as|is|or|we|so|if|an|no|up|and|the|for|with|from|via|per)\b)/i.test(L.text);
+        var endsTail = /\b(?:is|are|was|were|be|of|in|to|on|at|by|as|for|the|and|or|with|from|gives|yields|holds|follows|becomes|reads)[:;,]*\s*$/i.test(L.text);
+        if (prevOpenOrRef && tailGap <= normalGap * 1.45 && (startsTail || endsTail)) {
           L._paraTail = true;
           proseShaped = true;
         }
